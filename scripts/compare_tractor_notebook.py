@@ -51,8 +51,9 @@ def parse_toml(path):
         if val.startswith('"'):
             out[key] = val.strip('"')
         elif val.startswith("["):
-            inner = val.strip("[]").strip()
-            out[key] = [int(x) for x in inner.split(",") if x.strip()] if inner else []
+            # integer arrays, and string arrays such as the tractor_ancestry_labels sfkit adds
+            items = [x.strip() for x in val.strip("[]").split(",") if x.strip()]
+            out[key] = [x.strip('"') if x.startswith('"') else int(x) for x in items]
         elif val in ("true", "false"):
             out[key] = val == "true"
         else:
