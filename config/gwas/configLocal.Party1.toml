@@ -3,7 +3,7 @@ shared_keys_path = "example_data/keys"
 
 ## Data files
 geno_binary_file_prefix = "../split_data/party1/geno/chr%d_10k"
-geno_num_blocks = 1
+geno_num_blocks = 22
 geno_block_size_file = "../split_data/party1/chrom_sizes.txt"
 pheno_file = "../split_data/party1/pheno.txt"
 covar_file = "../split_data/party1/cov_reduced.txt"
@@ -17,6 +17,7 @@ geno_count_file = "../split_data/party1/all.gcount.transpose.bin"
 ## Output and cache paths
 output_dir = "out/party1"
 cache_dir = "cache/party1"
+pca_cache_file = "cache/party1/Qpc.txt"  # default: <cache_dir>/Qpc.txt
 
 ## Computational paramters
 local_num_threads = 8
