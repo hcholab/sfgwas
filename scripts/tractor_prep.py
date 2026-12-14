@@ -20,11 +20,17 @@ Subcommands (run each with -h for details):
            config/tractor/*.toml, fresh random MPC keys and the scripts symlink.
   compare  Compares the run's output with tractor_plaintext.py's output for the same
            samples (same tolerances as the oracle test).
+  scale    Applies public scaling constants (scales.tsv: column, shift, factor) to a
+           table's phenotype and covariate columns as (value - shift) * factor. Writes
+           pheno.txt/cov.txt for sfgwas (rows in --samples order), a scaled table (for the
+           sfgwas subcommand and tractor_plaintext.py), or both. Then checks each column's
+           range per sample group, because the protocol's accuracy depends on it.
 
 tractor_plaintext.py must sit in the same directory (its file readers are reused).
 """
 import argparse
 import os
+import re
 import socket
 import sys
 
@@ -444,6 +450,132 @@ def cmd_compare(a):
     sys.exit(0 if ok else 1)
 
 
+def read_scales(path):
+    """scales.tsv: a tab-separated header 'column shift factor', then one row per column to scale."""
+    s = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    absent = [c for c in ("column", "shift", "factor") if c not in s.columns]
+    if absent:
+        sys.exit(f"{path}: needs a tab-separated header with the columns column, shift and factor (no {absent})")
+    s = s[["column", "shift", "factor"]].copy()
+    if s["column"].duplicated().any():
+        sys.exit(f"{path} names columns more than once: {sorted(set(s['column'][s['column'].duplicated()]))}")
+    for c in ("shift", "factor"):
+        v = pd.to_numeric(s[c], errors="coerce")
+        bad = s["column"][~np.isfinite(v)].tolist()
+        if bad:
+            sys.exit(f"{path}: the {c} of {bad} is not a finite number")
+        s[c] = v
+    if (s["factor"] == 0).any():
+        sys.exit(f"{path}: a factor of 0 would make {s['column'][s['factor'] == 0].tolist()} constant")
+    return s.set_index("column")
+
+
+def range_check(v, is_pheno):
+    """The ranges in which the protocol's fixed-point and CKKS errors stay small (runbook, section 1.5)."""
+    mu, sd, p99 = v.mean(), v.std(), v.abs().quantile(0.99)
+    hints = []
+    if is_pheno:
+        if not sd >= 10:
+            hints.append("SD below 10: multiply by a power of 10 for SD 10-100")
+        if not abs(mu) <= 10 * sd:
+            hints.append("|mean| above 10 SD: subtract a public reference value closer to the trait's typical value")
+        if not p99 <= 1000:
+            hints.append("99th percentile of |x| above 1000: use a smaller factor")
+    else:
+        if not sd > 0:
+            hints.append("constant in this party: fine if it varies in another party's data, otherwise drop it "
+                         "from every party's cov.txt")
+        else:
+            if not p99 <= 10:
+                hints.append("99th percentile of |x| above 10: divide by a power of 10")
+            if not sd >= 0.05 * abs(mu):
+                hints.append("SD below 5% of |mean|: subtract a public reference value")
+    return mu, sd, p99, hints
+
+
+def cmd_scale(a):
+    if bool(a.pheno_out) != bool(a.cov_out):
+        sys.exit("give --pheno-out and --cov-out together")
+    if not (a.out or a.pheno_out):
+        sys.exit("give --out, or --pheno-out and --cov-out, or all three")
+    inputs = {os.path.abspath(p) for p in [a.table, a.scales] + (a.samples or [])}
+    for o in (a.out, a.pheno_out, a.cov_out):
+        if o and os.path.abspath(o) in inputs:
+            sys.exit(f"{o} is also an input")
+    with open(a.table) as f:
+        first = f.readline()
+    t = pd.read_csv(a.table, sep="\t" if "\t" in first else r"\s+", dtype=str, keep_default_na=False)
+    if a.sampleidcol not in t.columns:
+        sys.exit(f"{a.table}: no column {a.sampleidcol!r}")
+    t = t.set_index(a.sampleidcol)
+    if t.index.duplicated().any():
+        sys.exit(f"{a.table} lists samples more than once, e.g. {t.index[t.index.duplicated()][:3].tolist()}")
+    # By default, the columns the table subcommand names after pheno.txt/cov.txt, constant ones included,
+    # so that cov.txt keeps the same number of columns in every party.
+    phenos = a.phenocol.split(",") if a.phenocol else [c for c in t.columns if re.fullmatch(r"pheno\d+", c)]
+    covs = ([c for c in a.covarcollist.split(",") if c] if a.covarcollist is not None
+            else [c for c in t.columns if re.fullmatch(r"cov\d+", c)])
+    cols = phenos + covs
+    if not phenos:
+        sys.exit(f"{a.table}: no phenotype columns: give --phenocol")
+    if a.pheno_out and not covs:
+        sys.exit(f"{a.table}: no covariate columns for --cov-out: give --covarcollist")
+    absent = [c for c in cols if c not in t.columns]
+    if absent:
+        sys.exit(f"{a.table}: no column(s) {absent}")
+    if len(set(cols)) != len(cols):
+        sys.exit("a column is listed more than once in --phenocol/--covarcollist")
+    if a.samples:
+        groups = [(p, [l.split()[0] for l in open(p) if l.strip() and not l.startswith("#")]) for p in a.samples]
+    else:
+        groups = [(a.table, t.index.tolist())]
+    ids = [s for _, g in groups for s in g]
+    if len(set(ids)) != len(ids):
+        sys.exit("a sample appears more than once in --samples")
+    absent = [s for s in ids if s not in t.index]
+    if absent:
+        sys.exit(f"{len(absent)} sample(s) are not in {a.table}, e.g. {absent[:3]}")
+    t = t.loc[ids]
+    num = t[cols].apply(pd.to_numeric, errors="coerce")
+    bad = ~np.isfinite(num)
+    if bad.to_numpy().any():
+        where = {c: int(n) for c, n in bad.sum().items() if n}
+        sys.exit(f"missing or non-numeric values among the selected samples (column: count) {where}: "
+                 "pheno.txt and cov.txt need every value")
+    s = read_scales(a.scales)
+    unknown = [c for c in s.index if c not in cols]
+    if unknown:
+        sys.exit(f"{a.scales} names columns that are not among the phenotypes and covariates: {unknown}")
+    for c in s.index:
+        num[c] = (num[c] - s.at[c, "shift"]) * s.at[c, "factor"]
+
+    if a.pheno_out:
+        num[phenos].to_csv(a.pheno_out, sep="\t", header=False, index=False, float_format="%.10g")
+        num[covs].to_csv(a.cov_out, sep="\t", header=False, index=False, float_format="%.10g")
+        print(f"{a.pheno_out}: {len(num)} x {len(phenos)}, {a.cov_out}: {len(num)} x {len(covs)}")
+    if a.out:
+        out = t.copy()
+        for c in s.index:
+            out[c] = num[c].map(lambda x: f"{x:.10g}")
+        out.reset_index().to_csv(a.out, sep="\t", index=False)
+        print(f"{a.out}: {len(out)} samples, every column, with {list(s.index)} scaled")
+
+    # The check's numbers describe this data: they stay on this machine.
+    w = max(len(c) for c in cols)
+    nbad = 0
+    for path, g in groups:
+        print(f"range check, {path} ({len(g)} samples):")
+        sub_num = num.loc[g]
+        for c in cols:
+            mu, sd, p99, hints = range_check(sub_num[c], c in phenos)
+            nbad += bool(hints)
+            print(f"  {c:{w}s} {'scaled' if c in s.index else 'as is':6s}  mean {mu:9.3g}  sd {sd:9.3g}  "
+                  f"99th pct |x| {p99:9.3g}  {'CHECK: ' + '; '.join(hints) if hints else 'OK'}")
+    if nbad:
+        print(f"{nbad} column check(s) say CHECK. New constants must be public and agreed with the other parties, "
+              "never taken from this data.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -497,8 +629,27 @@ def main():
     c.add_argument("--plain", required=True, help="the --output prefix given to tractor_plaintext.py")
     c.add_argument("--phenocol", required=True)
 
+    sc = sub.add_parser("scale", help="apply public scaling constants and check the ranges")
+    sc.add_argument("--table", required=True, help="ID-keyed table with a header (e.g. from the table subcommand)")
+    sc.add_argument("--sampleidcol", default="IID")
+    sc.add_argument("--scales", required=True,
+                    help="tab-separated, header column/shift/factor: scaled = (value - shift) * factor; "
+                         "columns it doesn't list stay as they are")
+    sc.add_argument("--phenocol", help="phenotype columns (default: pheno1, pheno2, ..., as the table subcommand "
+                                       "names them)")
+    sc.add_argument("--covarcollist", help="covariate columns (default: every cov1, cov2, ..., constant ones "
+                                           "included, so that cov.txt keeps its column count)")
+    sc.add_argument("--samples", nargs="+",
+                    help="ID file(s), one ID per line (first column): the rows to use, in this order; each file is "
+                         "range-checked on its own (default: every row of the table, as one group)")
+    sc.add_argument("--pheno-out", help="write the phenotypes here as sfgwas reads them: no header, no ID column")
+    sc.add_argument("--cov-out", help="... and the covariates here (give both)")
+    sc.add_argument("--out", help="write the selected samples' rows of the table here, every column, with the "
+                                  "scales.tsv columns scaled")
+
     a = ap.parse_args()
-    {"table": cmd_table, "split": cmd_split, "sfgwas": cmd_sfgwas, "compare": cmd_compare}[a.cmd](a)
+    {"table": cmd_table, "split": cmd_split, "sfgwas": cmd_sfgwas, "compare": cmd_compare,
+     "scale": cmd_scale}[a.cmd](a)
 
 
 if __name__ == "__main__":

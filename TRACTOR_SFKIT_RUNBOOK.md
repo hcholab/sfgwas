@@ -282,7 +282,7 @@ head -1 variants.*.txt                          # the IDs must look alike, e.g. 
 cat variants.*.txt | sort | uniq -c | awk -v n=$(ls variants.*.txt | wc -l) '$1 == n {print $2}' > shared_snps.txt
 wc -l variants.*.txt shared_snps.txt; md5sum shared_snps.txt
 ```
-Send `shared_snps.txt` and `scales.tsv` to every party. `scales.tsv` is a tab-separated file. Its rows name columns of the step-3 table (`pheno1`…, `cov1`…, by position in `pheno.txt`/`cov.txt`), and the scaled value is (value − shift) × factor. Columns it doesn't list stay as they are. For example:
+Send `shared_snps.txt` and `scales.tsv` to every party. `scales.tsv` is a tab-separated file. Its rows name columns of the step-3 table (`pheno1`…, `cov1`…, by position in `pheno.txt`/`cov.txt`), and the scaled value is (value − shift) × factor. Columns it doesn't list stay as they are. Block D applies it with `tractor_prep.py scale`, which also prints the range check. For example:
 ```
 column	shift	factor
 pheno1	0	100
@@ -314,34 +314,8 @@ n=$(cat data/geno/ch*.pvar | grep -vc '^#'); echo "SNPs in the PGENs: $n, shared
 # step 8: sample_keep.txt (= the PGEN samples), pheno.txt / cov.txt in that order, scaled
 awk 'NR > 1 {print $1}' data/geno/ch1.psam > data/sample_keep.txt
 cmp data/sample_keep.txt split/all.ids || { echo "sample_keep.txt differs from split/all.ids"; exit 1; }
-python3 -I - <<'PY'
-import pandas as pd
-t = pd.read_csv("pheno_cov.tsv", sep="\t", dtype={"IID": str}).set_index("IID")
-ph = [c for c in t.columns if c.startswith("pheno")]
-cv = [c for c in t.columns if c.startswith("cov")]     # every cov.txt column, in order
-ids = [l.strip() for l in open("data/sample_keep.txt") if l.strip()]
-t = t.loc[ids, ph + cv].apply(pd.to_numeric, errors="raise")
-if t.isna().any().any():
-    raise SystemExit("missing values among the kept samples")
-s = pd.read_csv("scales.tsv", sep="\t", dtype={"column": str}).set_index("column")
-unknown = sorted(set(s.index) - set(t.columns))
-if unknown:
-    raise SystemExit(f"scales.tsv names columns that are not in the table: {unknown}")
-for c in s.index:
-    t[c] = (t[c] - s.at[c, "shift"]) * s.at[c, "factor"]
-t[ph].to_csv("data/pheno.txt", sep="\t", header=False, index=False, float_format="%.10g")
-t[cv].to_csv("data/cov.txt", sep="\t", header=False, index=False, float_format="%.10g")
-print(f"pheno.txt: {len(t)} x {len(ph)}, cov.txt: {len(t)} x {len(cv)}")
-for c in ph + cv:
-    v = t[c]; mu, sd, p99 = v.mean(), v.std(), v.abs().quantile(0.99)
-    if c in ph:
-        ok = sd >= 10 and abs(mu) <= 10 * sd and p99 <= 1000
-        hint = "pick a public reference shift closer to the trait's typical value, and a power-of-10 factor for SD 10-100"
-    else:
-        ok = sd > 0 and p99 <= 10 and sd >= 0.05 * abs(mu)
-        hint = "constant" if sd == 0 else ("divide by a power of 10 to get within +-10" if p99 > 10 else "subtract a public reference value")
-    print(f"  {c:8s} mean {mu:9.3g}  sd {sd:9.3g}  99th pct |x| {p99:9.3g}  {'OK' if ok else 'CHECK: ' + hint}")
-PY
+python3 -I $REPO/scripts/tractor_prep.py scale --table pheno_cov.tsv --scales scales.tsv \
+  --samples data/sample_keep.txt --pheno-out data/pheno.txt --cov-out data/cov.txt
 # step 9: SNP info files and genotype counts for sfgwas's QC (both scripts loop over chromosomes 1-22)
 python3 $REPO/scripts/createSnpInfoFiles.py data/geno/ch%d data | tail -1
 python3 $REPO/scripts/computeGenoCounts.py data/geno/ch%d data/sample_keep.txt data > data/computeGenoCounts.log 2>&1
@@ -356,7 +330,7 @@ md5sum shared_snps.txt scales.tsv data/snp_ids.txt data/chrom_sizes.txt
 BLOCK_D
 ```
 Before registering:
-- **Range check:** the check runs on this party's data only, and its numbers stay on this machine. Every line should say OK. If one says CHECK, the public constants don't suit this cohort. Agree on new public constants with the other parties, update everyone's `scales.tsv`, and rerun block D. Asking for new constants tells the others that something was out of range here, so settle the constants carefully before anyone runs the check. That is safe in place when only `scales.tsv` changed. If `shared_snps.txt` changed, move `data/` aside first, because `computeGenoCounts.py` silently reuses existing `data/chr*.gcount` files.
+- **Range check:** the check runs on this party's data only, and its numbers stay on this machine. Every line should say OK. If one says CHECK, its hint says which rule failed. A covariate constant in this party is fine if it varies in another party's data. Otherwise, the public constants don't suit this cohort. Agree on new public constants with the other parties, update everyone's `scales.tsv`, and rerun block D. Asking for new constants tells the others that something was out of range here, so settle the constants carefully before anyone runs the check. That is safe in place when only `scales.tsv` changed. If `shared_snps.txt` changed, move `data/` aside first, because `computeGenoCounts.py` silently reuses existing `data/chr*.gcount` files.
 - **Fingerprints:** compare the four `md5sum` lines of step 11 with every other party's. All four must be identical; they contain only the shared list and constants.
 - **Study form:** `num_snps` and `num_covs` must be the same for every party; `NUM_INDS` is this party's own.
 - **Missing variants:** never add `--fill-missing-variants` to the converter. Its missing calls are imputed as 0 in all three streams, which reads as "two non-AFR haplotypes, no alt allele", and QC doesn't see them. The shared list guarantees nothing is missing.
