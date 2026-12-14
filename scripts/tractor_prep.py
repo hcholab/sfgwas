@@ -198,17 +198,28 @@ def port_of(base, nparty, p, q):
 
 
 def check_ports(base, nparty, threads):
+    ports = [port_of(base, nparty, p, q) + t
+             for p in range(nparty + 1) for q in range(p + 1, nparty + 1) for t in range(threads)]
+    # A listening port inside the OS range for outgoing connections' local ports can be taken
+    # by one of the parties' own outgoing connections while they start up (bind: address
+    # already in use), so it is refused even when it is free right now.
+    try:
+        lo, hi = (int(x) for x in open("/proc/sys/net/ipv4/ip_local_port_range").read().split())
+    except (OSError, ValueError):
+        lo, hi = None, None
+    if lo is not None and any(lo <= x <= hi for x in ports):
+        sys.exit(f"ports {min(ports)}-{max(ports)} overlap this machine's ephemeral port range {lo}-{hi} "
+                 f"(local ports of outgoing connections, which can grab one mid-start-up): use --base-port "
+                 f"above {hi}, or at most {lo - (max(ports) - base) - 1}")
     busy = []
-    for p in range(nparty + 1):
-        for q in range(p + 1, nparty + 1):
-            for t in range(threads):
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
-                    s.bind(("0.0.0.0", port_of(base, nparty, p, q) + t))
-                except OSError:
-                    busy.append(port_of(base, nparty, p, q) + t)
-                finally:
-                    s.close()
+    for x in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("0.0.0.0", x))
+        except OSError:
+            busy.append(x)
+        finally:
+            s.close()
     if busy:
         sys.exit(f"port(s) {busy} are in use on this machine: pick another --base-port")
 
@@ -472,7 +483,9 @@ def main():
     f.add_argument("--block-size", type=int, default=8192, help="SNPs per block (default 8192, one ciphertext)")
     f.add_argument("--count-threshold", type=float, default=20)
     f.add_argument("--det-tol", type=float, default=1e-6)
-    f.add_argument("--base-port", type=int, default=51000)
+    f.add_argument("--base-port", type=int, default=62000,
+                   help="ports used: base+20 ... base+20*(parties+1)^2, plus one per MPC thread; keep them outside "
+                        "the OS ephemeral range (/proc/sys/net/ipv4/ip_local_port_range, usually 32768-60999)")
     f.add_argument("--threads", type=int, default=4)
     f.add_argument("--memory-limit", type=int, default=8000000000)
     f.add_argument("--keys", help="directory with the four shared_key_*.bin files (default: <run-dir>/keys, "

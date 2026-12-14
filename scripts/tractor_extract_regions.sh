@@ -5,7 +5,7 @@
 # samples, so this is what makes whole-chromosome runs practical.
 #
 # usage: scripts/tractor_extract_regions.sh -v VCF -m MSP -s SAMPLES -t TRACTOR_DIR -o OUTDIR
-#            [-b START] [-e END] [-w WINDOW] [-j JOBS] [-q MAF]
+#            [-b START] [-e END] [-w WINDOW] [-j JOBS] [-q MAF] [-i]
 #
 #   -v  phased VCF, bgzipped and indexed (all samples; -s picks the ones to keep)
 #   -m  two-way MSP whose haplotype columns follow SAMPLES' order
@@ -21,6 +21,9 @@
 #   -w  window length in bp (default 1000000)
 #   -j  windows processed at once (default 12)
 #   -q  minor allele frequency cutoff, computed on the kept samples (default 0.05)
+#   -i  set every variant's ID to CHROM:POS:REF:ALT, in the filtered VCFs and so in the Tractor
+#       files (sfkit's convert_tractor_to_blocks.py matches variants by ID, so every party
+#       needs the same IDs, and it rejects missing "." IDs)
 #
 # The chromosome name is taken from the MSP and must match the VCF's. Variants kept:
 # biallelic SNPs with MAF >= -q. prefixes.txt lists the non-empty windows' output prefixes in
@@ -28,12 +31,13 @@
 # Set PYTHON to choose the Python that runs extract_tracts.py (default python3).
 set -euo pipefail
 
-VCF="" MSP="" SAMPLES="" TRACTOR="" OUT="" START="" END="" WINDOW=1000000 JOBS=12 MAF=0.05
-while getopts "v:m:s:t:o:b:e:w:j:q:h" opt; do
+VCF="" MSP="" SAMPLES="" TRACTOR="" OUT="" START="" END="" WINDOW=1000000 JOBS=12 MAF=0.05 SETID=0
+while getopts "v:m:s:t:o:b:e:w:j:q:ih" opt; do
   case $opt in
     v) VCF=$OPTARG ;; m) MSP=$OPTARG ;; s) SAMPLES=$OPTARG ;; t) TRACTOR=$OPTARG ;; o) OUT=$OPTARG ;;
     b) START=$OPTARG ;; e) END=$OPTARG ;; w) WINDOW=$OPTARG ;; j) JOBS=$OPTARG ;; q) MAF=$OPTARG ;;
-    *) sed -n '2,29p' "$0"; exit 2 ;;
+    i) SETID=1 ;;
+    *) sed -n '2,31p' "$0"; exit 2 ;;
   esac
 done
 for v in VCF MSP SAMPLES TRACTOR OUT; do
@@ -44,6 +48,9 @@ for f in "$VCF" "$MSP" "$SAMPLES" "$TRACTOR/scripts/extract_tracts.py"; do
   [ -f "$f" ] || { echo "missing $f"; exit 2; }
 done
 PY=${PYTHON:-python3}
+for tool in bcftools "$PY"; do
+  command -v "$tool" > /dev/null || { echo "$tool not found on PATH (an alias or shell function is not visible to scripts)"; exit 2; }
+done
 
 # the MSP's chromosome and covered range [first window start, last window end)
 read -r CHROM MSP_START _ < <(awk -F'\t' '!/^#/ {print $1, $2, $3; exit}' "$MSP")
@@ -64,8 +71,14 @@ echo "$CHROM:$LO-$HI in windows of $WINDOW bp, $JOBS at a time, MAF >= $MAF, $(w
 one() { # id start end
   local tag v n
   tag=$(printf 'r%03d' "$1"); v="$OUT/vcf/$tag.vcf.gz"
-  bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -m2 -M2 -v snps "$VCF" -Ou 2> "$OUT/logs/$tag.bcftools.log" \
-    | bcftools view -q "$MAF:minor" -Oz -o "$v" 2>> "$OUT/logs/$tag.bcftools.log"
+  if [ "$SETID" = 1 ]; then
+    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -m2 -M2 -v snps "$VCF" -Ou 2> "$OUT/logs/$tag.bcftools.log" \
+      | bcftools view -q "$MAF:minor" -Ou 2>> "$OUT/logs/$tag.bcftools.log" \
+      | bcftools annotate --set-id '%CHROM:%POS:%REF:%ALT' -Oz -o "$v" 2>> "$OUT/logs/$tag.bcftools.log"
+  else
+    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -m2 -M2 -v snps "$VCF" -Ou 2> "$OUT/logs/$tag.bcftools.log" \
+      | bcftools view -q "$MAF:minor" -Oz -o "$v" 2>> "$OUT/logs/$tag.bcftools.log"
+  fi
   n=$(bcftools view -H "$v" | wc -l)
   if [ "$n" -gt 0 ]; then
     "$PY" "$TRACTOR/scripts/extract_tracts.py" --vcf "$v" --msp "$MSP" --num-ancs 2 \
@@ -75,7 +88,7 @@ one() { # id start end
   echo "$tag $CHROM:$2-$3 $n"
 }
 export -f one
-export VCF MSP SAMPLES OUT CHROM MAF PY TRACTOR
+export VCF MSP SAMPLES OUT CHROM MAF PY TRACTOR SETID
 
 id=0
 for ((a = LO; a <= HI; a += WINDOW)); do
