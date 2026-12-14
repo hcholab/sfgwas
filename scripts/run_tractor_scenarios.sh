@@ -24,10 +24,22 @@
 #   i  as g, plus PCA (2 PCs as covariates)
 #   j  as g, but SNP QC from precomputed genotype counts (use_precomputed_geno_count, the
 #      path pgen inputs use; it has no sample filter)
+#   k  pgen: what an sfkit SF-Tractor party registers. Main genotypes are per-chromosome
+#      PGEN files (22 chromosomes, one per block) made by plink2 from the generator's VCFs;
+#      snp_ids/snp_pos/chrom_sizes from scripts/createSnpInfoFiles.py and the genotype
+#      counts from scripts/computeGenoCounts.py; the Tractor streams converted by
+#      scripts/convert_tractor_to_blocks.py from Tractor-format text files (decoy samples,
+#      shuffled sample columns, an extra variant per chromosome, FID_IID sample names at
+#      party 2) and checked byte for byte against the generator's own streams. QC on with
+#      use_precomputed_geno_count = true, n=1,000   5 / 1e-9
+#   l  as k, plus PCA (2 PCs; sfgwas reads the PGEN files with plink2)
 #
 # Each scenario directory holds fixture/, config/tractor/, a scripts symlink (QC/PCA
 # shell out to scripts/ relative to the working directory), party logs, oracle.log and
-# notebook.log. The script exits non-zero if any run or check fails.
+# notebook.log; the pgen scenarios also data/party*/, laid out as sfkit registers it, and
+# prepare.log. The pgen scenarios need plink2, and python3 with numpy (which sfgwas itself
+# calls to read PGEN files), on the PATH. The script exits non-zero if any run or check
+# fails.
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -41,12 +53,12 @@ while getopts "o:b:p:j:h" opt; do
     b) BIN=$OPTARG ;;
     p) PY=$OPTARG ;;
     j) JOBS=$OPTARG ;;
-    *) sed -n '2,30p' "$0"; exit 2 ;;
+    *) sed -n '2,45p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j)
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l)
 
 mkdir -p "$OUTROOT"
 OUTROOT=$(cd "$OUTROOT" && pwd)
@@ -69,6 +81,8 @@ spec() {
     h) echo "-n1 500 -n2 500 -m 40 -rare 0.35 -seed 7|20|1e-6|off|0" ;;
     i) echo "-n1 500 -n2 500 -m 40 -nblocks 2 -missing 0.005 -bad-inds 0.05 -bad-snps 0.1 -rare 0.15|5|1e-9|blocks|2" ;;
     j) echo "-n1 500 -n2 500 -m 40 -nblocks 2 -missing 0.005 -bad-snps 0.1 -rare 0.15|5|1e-9|counts|0" ;;
+    k) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
+    l) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|2" ;;
     *) return 1 ;;
   esac
 }
@@ -79,9 +93,10 @@ write_configs() { # dir index flags thr tol qc npcs
   local n1 n2 m nb
   n1=$(wc -l < "$fix/party1/pheno.txt"); n2=$(wc -l < "$fix/party2/pheno.txt")
   m=$(paste -sd+ "$fix/party1/geno_block_sizes.txt" | bc); nb=$(wc -l < "$fix/party1/geno_block_sizes.txt")
-  local skip_qc=true gmiss=1.0 maf=0.0 imiss=1.0 precomp=false
+  local skip_qc=true gmiss=1.0 maf=0.0 imiss=1.0 precomp=false format=blocks
   if [ "$qc" = blocks ]; then skip_qc=false; gmiss=0.1; maf=0.05; imiss=0.1; fi
   if [ "$qc" = counts ]; then skip_qc=false; gmiss=0.1; maf=0.05; precomp=true; fi
+  if [ "$qc" = pgen ]; then skip_qc=false; gmiss=0.1; maf=0.05; precomp=true; format=pgen; fi
   local skip_pca=true
   [ "$npcs" -gt 0 ] && skip_pca=false
   mkdir -p "$dir/config/tractor"
@@ -101,7 +116,7 @@ num_inds = [0, $n1, $n2]
 num_snps = $m
 num_covs = 2
 cov_all_ones = false
-geno_file_format = "blocks"
+geno_file_format = "$format"
 use_precomputed_geno_count = $precomp
 geno_num_blocks = $nb
 use_cached_qc = false
@@ -128,6 +143,8 @@ use_high_prec_cov_ortho = false
 use_tractor_phase_3 = true
 tractor_count_threshold = $thr
 tractor_det_tol = $tol
+# not an sfgwas setting: sfkit adds it for its post-processing, and sfgwas must ignore it
+tractor_ancestry_labels = ["AMR", "EUR"]
 binding_ipaddr = "0.0.0.0"
 
 [servers.party0]
@@ -145,7 +162,24 @@ EOF
   for p in 0 1 2; do
     {
       echo "shared_keys_path = \"$REPO/example_data/keys\""
-      if [ $p -gt 0 ]; then
+      if [ $p -gt 0 ] && [ "$format" = pgen ]; then
+        # as sfkit writes it for a party that registered data/party<p>
+        local d="$dir/data/party$p"
+        cat <<EOF
+geno_binary_file_prefix = "$d/geno/ch%d"
+geno_block_size_file = "$d/chrom_sizes.txt"
+pheno_file = "$d/pheno.txt"
+covar_file = "$d/cov.txt"
+snp_position_file = "$d/snp_pos.txt"
+sample_keep_file = "$d/sample_keep.txt"
+snp_ids_file = "$d/snp_ids.txt"
+geno_count_file = "$d/all.gcount.transpose.bin"
+tractor_geno_prefix_a = "$d/tractor/anc0.hapcount"
+tractor_geno_prefix_amr = "$d/tractor/anc0.dosage"
+tractor_geno_prefix_eur = "$d/tractor/anc1.dosage"
+assoc_num_blocks_parallel = 1
+EOF
+      elif [ $p -gt 0 ]; then
         local d="$fix/party$p"
         cat <<EOF
 geno_binary_file_prefix = "$d/geno"
@@ -168,6 +202,33 @@ EOF
   done
 }
 
+# Builds data/party<p> for a pgen scenario the way an sfkit participant does: PGEN files
+# from VCFs, sfgwas's SNP info and genotype count scripts, and the Tractor converter. The
+# converted streams must equal the ones the generator wrote for the same samples.
+prepare_pgen() { # dir
+  local dir=$1 p c b src data delim
+  for p in 1 2; do
+    src="$dir/fixture/party$p"; data="$dir/data/party$p"
+    mkdir -p "$data/geno"
+    delim=""
+    [ $p = 2 ] && delim="--id-delim _"  # party 2's samples are named <FID>_<IID>
+    for c in $(seq 1 "$(ls "$src"/vcf/chr*.vcf | wc -l)"); do
+      # shellcheck disable=SC2086
+      plink2 --vcf "$src/vcf/chr$c.vcf" $delim --make-pgen --out "$data/geno/ch$c" > /dev/null || return 1
+    done
+    cp "$src/pheno.txt" "$src/cov.txt" "$src/sample_keep.txt" "$data/" || return 1
+    python3 "$REPO/scripts/createSnpInfoFiles.py" "$data/geno/ch%d" "$data" || return 1
+    python3 "$REPO/scripts/computeGenoCounts.py" "$data/geno/ch%d" "$data/sample_keep.txt" "$data" || return 1
+    python3 -I "$REPO/scripts/convert_tractor_to_blocks.py" --tractor-prefix "$src/tractor_text/chr%d" \
+      --geno-prefix "$data/geno/ch%d" --data-path "$data" --anc1-hapcount || return 1
+    for b in $(seq 0 $(( $(wc -l < "$data/chrom_sizes.txt") - 1 ))); do
+      cmp "$data/tractor/anc0.hapcount.$b.bin" "$src/tractor_a.$b.bin" &&
+        cmp "$data/tractor/anc0.dosage.$b.bin" "$src/tractor_amr.$b.bin" &&
+        cmp "$data/tractor/anc1.dosage.$b.bin" "$src/tractor_eur.$b.bin" || return 1
+    done
+  done
+}
+
 run_one() { # name index
   local name=$1 idx=$2 s flags thr tol qc npcs
   s=$(spec "$name") || { echo "$name: unknown scenario"; return 1; }
@@ -176,6 +237,10 @@ run_one() { # name index
   rm -rf "$dir"; mkdir -p "$dir"
   # shellcheck disable=SC2086
   (cd "$REPO" && go run ./scripts/gen_tractor_fixture -out "$dir/fixture" $flags) > "$dir/fixture.log" 2>&1 || { echo "$name: fixture generation failed"; return 1; }
+  if [ "$qc" = pgen ]; then
+    prepare_pgen "$dir" > "$dir/prepare.log" 2>&1 || { echo "$name: pgen data preparation FAILED; see $dir/prepare.log"; return 1; }
+    echo "$name: pgen data prepared by plink2, createSnpInfoFiles.py, computeGenoCounts.py and the converter; streams match the generator's"
+  fi
   write_configs "$dir" "$idx" "$flags" "$thr" "$tol" "$qc" "$npcs"
   ln -sfn "$REPO/scripts" "$dir/scripts"
 

@@ -126,7 +126,41 @@ Once SF-GWAS finishes, it generates `assoc.txt` in the output directory specifie
 
 Output, per data party: `tractor_<k>.txt` for phenotype k, one tab-separated row per tested SNP (`beta_A se_A p_A beta_AMR se_AMR p_AMR beta_EUR se_EUR p_EUR valid`; statistics are NaN where `valid` is false), and `tractor_snp_index.txt`, the 0-based global index of each row's SNP. The protocol reveals det of the normalized 3x3 design matrix and the aggregate dosage counts for every SNP, and the remaining sufficient statistics only for SNPs that pass the det/count filter (see `gwas/tractor.go`).
 
-`scripts/run_tractor_scenarios.sh` generates synthetic scenarios (`scripts/gen_tractor_fixture`), runs the three parties, and checks each run against a plaintext oracle (`TestTractorOracle`, which accepts any run directory through `SFGWAS_TRACTOR_RUN_DIR`) and the reference notebook (`scripts/compare_tractor_notebook.py`).
+With `geno_file_format = "pgen"`, block b is chromosome b+1 (`geno_num_blocks` blocks, one line each in `geno_block_size_file`), and QC requires `use_precomputed_geno_count = true` (`all.gcount.transpose.bin` from `computeGenoCounts.py`); that QC path filters SNPs but not samples. Only two-way admixture is supported: "AMR" and "EUR" are just the code's names for ancestry 0 and ancestry 1.
+
+#### Converting Tractor's output
+
+`scripts/convert_tractor_to_blocks.py` writes the three streams from the files Tractor's [`extract_tracts.py`](https://github.com/Atkinson-Lab/Tractor) produces for each chromosome c (`<prefix>.anc0.hapcount.txt`, `<prefix>.anc0.dosage.txt` and `<prefix>.anc1.dosage.txt`, optionally gzipped; tab-separated with a header `CHROM POS ID REF ALT <sample IDs>` and one row per variant), next to PGEN main genotypes and the files `createSnpInfoFiles.py` writes:
+
+```
+python3 scripts/convert_tractor_to_blocks.py --tractor-prefix TRACTOR_PREFIX --geno-prefix PGEN_PREFIX --data-path DATA_DIR
+```
+
+`TRACTOR_PREFIX` and `PGEN_PREFIX` contain `%d` in place of the chromosome number (e.g. `tractor_out/cohort.chr%d` and `geno/chr%d`); `DATA_DIR` holds `chrom_sizes.txt`, `sample_keep.txt` and `snp_ids.txt` (`--chrom-sizes`, `--sample-keep`, `--snp-ids` point elsewhere). For each chromosome c = 1..N (N = lines of `chrom_sizes.txt`) it writes, into `DATA_DIR/tractor/` (or `--out-dir`), the files of block b = c-1:
+
+| file | stream | config key |
+| --- | --- | --- |
+| `anc0.hapcount.<b>.bin` | A: haplotypes of ancestry 0 (0..2) | `tractor_geno_prefix_a = "DATA_DIR/tractor/anc0.hapcount"` |
+| `anc0.dosage.<b>.bin` | X_AMR: alternate alleles on ancestry-0 haplotypes | `tractor_geno_prefix_amr = "DATA_DIR/tractor/anc0.dosage"` |
+| `anc1.dosage.<b>.bin` | X_EUR: alternate alleles on ancestry-1 haplotypes | `tractor_geno_prefix_eur = "DATA_DIR/tractor/anc1.dosage"` |
+
+Each is an int8 matrix of samples by variants, exactly `num_inds` x (chromosome size) bytes:
+
+- rows are the samples of the chromosome's `.psam` that `sample_keep.txt` keeps, in `.psam` order, as `plink2 --keep --indiv-sort none` gives them to SF-GWAS (and so the order of `pheno.txt` and `cov.txt`). Tractor's sample IDs are matched to the IIDs or to `FID_IID` (`--id-format`); a one-column `sample_keep.txt` is matched on IID and a two-column one on FID and IID, as in `split_cohort_into_parties.py`.
+- columns are the chromosome's `.pvar` variants in order (the order of `snp_ids.txt`, which is checked). Each is taken from the Tractor row with the same ID, which must also have the same POS, REF and ALT. A `.pvar` variant missing from the Tractor files is an error unless `--fill-missing-variants` fills it with missing calls; Tractor rows for other variants are skipped.
+- values are counts; missing calls (`.`, `NA`, negative numbers) become -1.
+
+The converter also checks that `anc0.dosage <= anc0.hapcount` and `anc1.dosage <= 2 - anc0.hapcount` wherever all are called (and, with `--anc1-hapcount`, that Tractor's `anc1.hapcount` file is `2 - anc0.hapcount`), verifies every output size, and prints a per-chromosome summary. It replaces earlier outputs and renames a block's files into place only after its checks pass, so a failed run never leaves a complete set behind. It streams the inputs and writes through memory maps (memory stays near `--buffer-mb` plus one chromosome's variant IDs) and needs only numpy, so it also runs in the sfkit image, which is how sfkit's SF-Tractor workflow (study type `SF-GWAS-TRACTOR`) expects participants to prepare the `tractor/` folder of their registered data directory:
+
+```
+docker run --rm -v /path/to/data:/data -v /path/to/tractor:/tractor --entrypoint python ghcr.io/hcholab/sfkit \
+    /sfkit/sfgwas/scripts/convert_tractor_to_blocks.py \
+    --tractor-prefix /tractor/cohort.chr%d --geno-prefix /data/geno/ch%d --data-path /data
+```
+
+#### Testing
+
+`scripts/run_tractor_scenarios.sh` generates synthetic scenarios (`scripts/gen_tractor_fixture`), runs the three parties, and checks each run against a plaintext oracle (`TestTractorOracle`, which accepts any run directory through `SFGWAS_TRACTOR_RUN_DIR`) and the reference notebook (`scripts/compare_tractor_notebook.py`). Scenarios `k` and `l` (the latter with PCA) take the PGEN path end to end: the generator also writes VCFs and Tractor-format text files (`-pgen-inputs`), which plink2, `createSnpInfoFiles.py`, `computeGenoCounts.py` and the converter turn into the inputs an SF-Tractor party registers; the converted streams must equal the generator's own. They need `plink2` and `python3` with numpy on the `PATH`. `python3 -m unittest discover -s tests/scripts` tests the converter's matching rules and error handling.
 
 ## Contact for questions
 
