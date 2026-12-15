@@ -14,6 +14,7 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
   - Blocks A–D as written, the intersection included, ran on the mock parties of Nov 30, with candidate lists from fake common-variant `.pvar` files and random PCs. One party lacked 20 of the other's SNPs. The pilot path was run too.
   - Both data folders then went through sfkit's `register_data`, config writing and three-party run. The fingerprints matched, and the 7,992 valid SNPs matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
   - The placeholder alternative (appendix) passed scenario m of `scripts/run_tractor_scenarios.sh` and the same sfkit run.
+- Candidates filtered by the common-variant run's `gkeep.txt`, with `skip_qc` true (2026-12-15): Blocks A–D on the same mock parties with a mock `gkeep.txt`, then sfkit's `register_data`, config writing and three-party run. Step 0 kept exactly the IDs marked 1, with the same md5 at both parties, and stopped on a `gkeep.txt` of the wrong length or with other values. The study skipped QC, all 7,808 shared SNPs came back, and the 6,852 valid ones matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
 
 **Not rehearsed:**
 - The Docker image.
@@ -26,7 +27,7 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
 ## 0. Before anyone preps: code and image (study lead)
 
 State on 2026-12-14:
-- **sfgwas:** branch `tractor-fixes` on GitHub; a7d7f53 has `tractor_extract_regions.sh -k` with multiallelic splitting. The one-way list flow below also needs `tractor_prep.py table --qpc`, `shared-vcf` and `pilot`, which were uncommitted on 2026-12-14. Every party checks out the same commit, one that includes them.
+- **sfgwas:** branch `tractor-fixes` on GitHub; a7d7f53 has `tractor_extract_regions.sh -k` with multiallelic splitting. The list flow below also needs `tractor_prep.py table --qpc`, `shared-vcf` and `pilot`, which are in e11a26d (2026-12-15). Every party checks out the same commit, at or after e11a26d; the study lead says which.
 - **Image:** `ghcr.io/hcholab/sfkit@sha256:39947749a9ee6d776672443dd5707e7ab25a60872f9fed18c4f5cab394068116`, built from sfkit `tractor` (7b90550, which pins sfgwas 7a5649c). Use the digest: the `:tractor` tag is rebuilt on every push to that branch.
 - **Every party, CP0 included, must run the same image**, because the Tractor branch changed the CKKS key setup. CP0 takes the website's image, `:tractor`, so nobody pushes to sfkit `tractor` while the study runs.
 - **Website:** dev.yale.sfkit.org. Its `SFKIT_CLI_IMAGE` is `:tractor`, set by hand; a push to `dev-yale` resets it to `:dev`. The site's instructions show other images and `install.sh` (the latest release, without Tractor), so participants use the digest above.
@@ -52,14 +53,14 @@ Write these down and give every party the same copy:
 1. **Ancestry coding.** Ancestry 0 is AFR and ancestry 1 is everything else; use the study label `AFR,nonAFR`. Each party collapses its own MSP to this coding, using the AFR code from its own MSP header. AoU's G-nomix header is `EUR=0 EAS=1 NAT=2 AFR=3 SAS=4`. Secure Tractor is two-way only: Latino/AMR cohorts would need a k-way extension.
 2. **Variant naming.** Use the same genome build, the chromosome naming of the candidate list's IDs (`chr1` vs `1`) in the VCFs, and variant IDs `CHROM:POS:REF:ALT`, which Block B sets. Multiallelic records are split into one SNP per ALT allele, as the list names them: a listed `C:T` is taken from a `C → G,T` record, with the G calls as reference. Only SNPs are used.
 3. **SNP set.** AoU doesn't let its variant list leave the workbench, but it may send back the intersection with MVP's list (decided 2026-12-15).
-   - **Candidates:** the common-variant SF-GWAS run's SNP list, identical at every party (the ID column of its 22 `.pvar` files, Block A step 0). Compare its md5 across parties.
+   - **Candidates:** the SNPs that passed the common-variant SF-GWAS run's QC: the IDs of its 22 `.pvar` files whose line in that run's `gkeep.txt` is 1 (Block A step 0). The `.pvar` files alone list that run's input before QC, tens of millions of variants, because sfgwas applies QC inside the protocol. Every party holds the same `gkeep.txt`, because sfgwas reveals the QC filter to all of them, so the list is identical at every party. Compare its md5 across parties.
    - **Extraction:** every party extracts only the listed SNPs (`-k`), with no local MAF filter (`-q 0`).
    - **Intersection** (section 6):
      - Each party lists the candidate SNPs its own Tractor files cover.
      - MVP sends its list to AoU. AoU intersects it with its own and sends the result back as `shared_snps.txt`, with its md5.
      - The intersection shows MVP which of its SNPs AoU lacks. Nothing else derived from AoU's data leaves the workbench: only "md5 matches" and the OK/CHECK verdicts.
    - **Block D** builds every party's data on exactly `shared_snps.txt`. It stops if a party's Tractor files lack one of those SNPs.
-   - The exact pooled filters are applied inside the protocol by QC: `maf_lb` 0.01, plus `gmiss` and `hwe_ub`.
+   - **No QC in this study** (`skip_qc` true): the candidates already passed the common-variant run's pooled QC (MAF, missingness, HWE), and the study tests every SNP of `shared_snps.txt`. Tractor's own filters still mark a SNP invalid when an ancestry's count is below `tractor_count_threshold` or the det check fails.
 4. **Phenotypes and covariates.**
    - Every party uses the same columns, in the same order, with the same definitions and units.
    - No column may be constant across all parties, and do not add an intercept column (sfkit adds one).
@@ -83,7 +84,7 @@ Write these down and give every party the same copy:
    | `num_snps` | lines of `shared_snps.txt` (step 11 prints it) |
    | `num_covs` | columns of `cov.txt`, PCs included (4 + 10 = 14 here) |
    | `num_pcs_to_remove` | 0 (item 6) |
-   | QC | `maf_lb` 0.01, `gmiss` 0.1, `hwe_ub` 28.374 (website defaults; the pgen QC path filters SNPs, not samples) |
+   | `skip_qc` | true (item 3); the other QC fields are then unused |
    | `tractor_count_threshold` | 20 |
    | `tractor_det_tol` | 1e-6 |
    | `tractor_ancestry_labels` | `AFR,nonAFR` |
@@ -128,6 +129,7 @@ Copy these by hand into one local input folder, then make it read-only. On AoU, 
 | one `.psam`, `sample_keep.txt`, `pheno.txt`, `cov.txt` | the common-variant SF-GWAS run's inputs, **unscaled**; used only to key `pheno.txt`/`cov.txt` rows by sample ID (rows follow `.psam` order filtered by `sample_keep.txt`) |
 | `Qpc.txt` | that run's PCs for this party's samples (section 1.6) |
 | that run's 22 `.pvar` files | for the candidate SNP list (Block A step 0) |
+| that run's `gkeep.txt` | its SNP QC filter, one `1`/`0` line per SNP of those `.pvar` files in chromosome order; in the run's cache folder (`cache/party<N>/`), next to `Qpc.txt` |
 
 ```
 mkdir -p ~/tractor_real/input        # copy the files above into it, then:
@@ -146,7 +148,7 @@ export CHROMS="$(seq 1 22)"
 export VCF_PATTERN='AFR.chr%d.aou.v9.phased.vcf.gz' MSP_PATTERN='AFR.chr%d.gnomix.msp.tsv.gz'   # EDIT: your file names
 export PSAM=$(ls $IN/*.psam | head -1) KEEP=$IN/sample_keep.txt PHENO=$IN/pheno.txt COV=$IN/cov.txt
 export AFR_CODE=3                                                      # EDIT: AFR's code in your MSP header
-export CV_PVAR_PATTERN='cv.chr%d.pvar' QPC=$IN/Qpc.txt                 # EDIT: the common-variant run's .pvar names
+export CV_PVAR_PATTERN='cv.chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # EDIT: the common-variant run's .pvar names
 export LIST=$W/prep/cv_list.txt JOBS=12
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
@@ -164,9 +166,12 @@ bash -c 'command -v bcftools plink2 python3'                           # all thr
 bash <<'BLOCK_A' 2>&1 | tee $W/blockA.log
 set -euo pipefail
 cd $W/prep
-# step 0: the candidate SNP list, the same file at every party (compare the md5)
-for c in $CHROMS; do grep -v '^#' $IN/$(printf "$CV_PVAR_PATTERN" $c) | cut -f3; done > cv_list.txt
-echo "candidate SNPs: $(wc -l < cv_list.txt)"; md5sum cv_list.txt
+# step 0: the candidate SNP list = the common-variant run's SNPs that passed its QC, the same file at every party
+for c in $(seq 1 22); do grep -v '^#' $IN/$(printf "$CV_PVAR_PATTERN" $c) | cut -f3; done > cv_all.txt
+[ "$(wc -l < cv_all.txt)" = "$(wc -l < $GKEEP)" ] || { echo "gkeep.txt needs one line per .pvar SNP: wrong run?"; exit 1; }
+paste cv_all.txt $GKEEP | awk '$2 != "0" && $2 != "1" {bad = 1; exit} $2 == "1" {print $1} END {exit bad}' > cv_list.txt \
+  || { echo "gkeep.txt must hold only 0 and 1 lines"; exit 1; }
+echo "candidate SNPs: $(wc -l < cv_list.txt) of the $(wc -l < cv_all.txt) in the .pvar files"; md5sum cv_list.txt
 # step 1: checks
 ref=$(bcftools query -l $IN/$(printf "$VCF_PATTERN" 1) | md5sum)
 for c in $CHROMS; do
@@ -205,7 +210,7 @@ cat split/chr1.log
 BLOCK_A
 ```
 What to check in the output:
-- **Candidate list:** its md5 must match every other party's. Its IDs must use the VCFs' chromosome names (`chr22:…` vs `22:…`).
+- **Candidate list:** its md5 must match every other party's. Its IDs must use the VCFs' chromosome names (`chr22:…` vs `22:…`). The count is the SNPs that passed the common-variant run's QC, a fraction of the `.pvar` total; it decides the run's size (section 2).
 - **PCs:** `table` says which covariate columns hold the PCs (here `cov5`..`cov14`). It stops if `Qpc.txt` doesn't have one value per sample.
 - **Chromosome names:** each line shows the VCF's and the MSP's. Either form is fine, because step 2 rewrites the MSP's to match the VCF's (a mismatch would silently give every SNP the last window's ancestry).
 - **Sample count:** `in both` is the number of usable samples. `split/all.ids` lists them in VCF order, and `msp2/chr*.sub.tsv` holds the MSPs cut to them. `split` stops if an MSP's sample order doesn't match the VCF.
@@ -306,7 +311,7 @@ awk 'NR > 1 {print $1}' data/geno/ch1.psam > data/sample_keep.txt
 cmp data/sample_keep.txt split/all.ids || { echo "sample_keep.txt differs from split/all.ids"; exit 1; }
 python3 -I $REPO/scripts/tractor_prep.py scale --table pheno_cov.tsv --scales scales.tsv \
   --samples data/sample_keep.txt --pheno-out data/pheno.txt --cov-out data/cov.txt
-# step 9: SNP info files and genotype counts for sfgwas's QC (both scripts loop over chromosomes 1-22)
+# step 9: SNP info files, and genotype counts (read only by QC, which this study skips; both scripts loop over chromosomes 1-22)
 python3 $REPO/scripts/createSnpInfoFiles.py data/geno/ch%d data | tail -1
 python3 $REPO/scripts/computeGenoCounts.py data/geno/ch%d data/sample_keep.txt data > data/computeGenoCounts.log 2>&1
 ls -l data/all.gcount.transpose.bin
@@ -342,7 +347,7 @@ Before registering:
 - `beta/se/pval_AFR` and `beta/se/pval_nonAFR`;
 - `valid`.
 
-Statistics are NaN where `valid` is false, which happens when a SNP fails the count-20 or det filter. QC-removed SNPs are absent. Divide betas and SEs by the phenotype's factor to get original units; t and p don't change. The raw sfgwas outputs (`tractor_<k>.txt`, `tractor_snp_index.txt`) stay next to it. On AoU, the rule against reporting counts below 20 applies to anything exported.
+Statistics are NaN where `valid` is false, which happens when a SNP fails the count-20 or det filter. With `skip_qc`, every shared SNP has a row. Divide betas and SEs by the phenotype's factor to get original units; t and p don't change. The raw sfgwas outputs (`tractor_<k>.txt`, `tractor_snp_index.txt`) stay next to it. On AoU, the rule against reporting counts below 20 applies to anything exported.
 
 **Memory of the secure run** (measured on synthetic data, 5 phenotypes, 14 covariates):
 - **Data party:** peak RSS was 13–13.6 GB at 99k SNPs and 15.3–16.5 GB at 198k. Making all 198k SNPs one block raised it to 19–22 GB.
@@ -379,7 +384,7 @@ The sfkit helper scripts need all 22 chromosomes, so a pilot must take a slice o
 - **Multiallelic records.** In a whole-cohort VCF many listed SNPs sit in multiallelic records, so `-k` splits them (`bcftools norm -m-any`) before matching IDs.
 - **`-T`, not `-R`.** With `-k`, the extraction streams through the chromosome and keeps the listed positions (`bcftools view -T`). Jumping to each position through the index (`-R`) was far slower on a dense VCF, because a tabix index resolves only 16 kb, which is thousands of records there.
 - **SNP order.** The split records come in each VCF's ALT order, so two parties can list the SNPs at one position differently. `shared-vcf` sorts them by position, REF and ALT, and checks the result.
-- **Placeholders (not used in this study).** A party that may not send back the intersection can instead keep the other party's whole list: `shared-vcf --placeholders` turns the SNPs it lacks into all-missing records, the converter then needs `--fill-missing-variants`, and QC removes those SNPs as long as `gmiss` is below that party's share of the samples. Scenario m of `scripts/run_tractor_scenarios.sh` tests this. It reveals the same thing as the intersection, through the revealed QC filter and the results.
+- **Placeholders (not used in this study).** A party that may not send back the intersection can instead keep the other party's whole list: `shared-vcf --placeholders` turns the SNPs it lacks into all-missing records, the converter then needs `--fill-missing-variants`, and QC removes those SNPs as long as `gmiss` is below that party's share of the samples. It needs QC on, so it doesn't fit this study's `skip_qc`. Scenario m of `scripts/run_tractor_scenarios.sh` tests this. It reveals the same thing as the intersection, through the revealed QC filter and the results.
 - **Scripts can't see aliases.** The chr22 test first failed with `bcftools: command not found` inside the script, because an alias isn't visible to scripts.
 - **Input scale** (all measured with real AoU data or synthetic admixed data):
   - Raw covariates (age, BMI) gave |Δbeta|/SE up to 0.09; constant-scaled covariates fixed most of it.
