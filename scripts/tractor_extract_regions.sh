@@ -27,7 +27,10 @@
 #   -k  keep only variants whose ID (as -i sets it, so -k needs -i) is listed in IDS: one
 #       CHROM:POS:REF:ALT per line, with the VCF's chromosome naming; lines for other
 #       chromosomes are ignored; REF and ALT must match exactly (A:G does not match G:A).
-#       Writes this chromosome's IDs to OUTDIR/keep.ids and reports how many were found.
+#       Multiallelic records are split first (bcftools norm -m-any), as such lists name each
+#       ALT allele on its own: a listed C:T is taken from a C -> G,T record, with the G calls
+#       as reference. Writes this chromosome's IDs to OUTDIR/keep.ids and reports how many
+#       were found.
 #
 # The chromosome name is taken from the MSP and must match the VCF's. Variants kept:
 # biallelic SNPs with MAF >= -q (and, with -k, listed in IDS). prefixes.txt lists the non-empty
@@ -42,7 +45,7 @@ while getopts "v:m:s:t:o:b:e:w:j:q:ik:h" opt; do
     v) VCF=$OPTARG ;; m) MSP=$OPTARG ;; s) SAMPLES=$OPTARG ;; t) TRACTOR=$OPTARG ;; o) OUT=$OPTARG ;;
     b) START=$OPTARG ;; e) END=$OPTARG ;; w) WINDOW=$OPTARG ;; j) JOBS=$OPTARG ;; q) MAF=$OPTARG ;;
     i) SETID=1 ;; k) IDS=$OPTARG ;;
-    *) sed -n '2,36p' "$0"; exit 2 ;;
+    *) sed -n '2,39p' "$0"; exit 2 ;;
   esac
 done
 for v in VCF MSP SAMPLES TRACTOR OUT; do
@@ -82,18 +85,24 @@ fi
 
 mkdir -p "$OUT/vcf" "$OUT/logs"
 OUT=$(cd "$OUT" && pwd)
-if [ -n "$IDS" ]; then # keep.pos lets bcftools skip unlisted sites before decoding genotypes
+if [ -n "$IDS" ]; then # keep.pos: the listed positions, for bcftools -T
   chrom_ids > "$OUT/keep.ids"
   awk -F: -v OFS='\t' '{print $1, $2}' "$OUT/keep.ids" | sort -u -k2,2n > "$OUT/keep.pos"
 fi
 echo "$CHROM:$LO-$HI in windows of $WINDOW bp, $JOBS at a time, MAF >= $MAF, $(wc -l < "$SAMPLES") samples${IDS:+, $NIDS listed IDs}"
 
 one() { # id start end
-  local tag v n log
+  local tag v n log dup
   tag=$(printf 'r%03d' "$1"); v="$OUT/vcf/$tag.vcf.gz"; log="$OUT/logs/$tag.bcftools.log"
-  if [ -n "$IDS" ]; then # ID=@ is read relative to OUT: bcftools cannot parse a path with spaces there
-    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -T "$OUT/keep.pos" -m2 -M2 -v snps "$VCF" -Ou 2> "$log" \
-      | bcftools view -q "$MAF:minor" -Ou 2>> "$log" \
+  if [ -n "$IDS" ]; then
+    # Streams the window (-T drops unlisted positions early). -R would jump to the listed
+    # positions instead, but a tabix index resolves only 16 kb, thousands of records in a
+    # dense cohort VCF, so it re-reads them for every position: 30x slower in a test.
+    # Multiallelic records are split, then the SNPs listed with their exact alleles kept.
+    # ID=@ is read relative to OUT: bcftools cannot parse a path with spaces there.
+    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -T "$OUT/keep.pos" "$VCF" -Ou 2> "$log" \
+      | bcftools norm -m-any -Ou 2>> "$log" \
+      | bcftools view -m2 -M2 -v snps -q "$MAF:minor" -Ou 2>> "$log" \
       | bcftools annotate --set-id '%CHROM:%POS:%REF:%ALT' -Ou 2>> "$log" \
       | (cd "$OUT" && bcftools view -i 'ID=@keep.ids' -Oz -o "$v") 2>> "$log"
   elif [ "$SETID" = 1 ]; then
@@ -104,7 +113,11 @@ one() { # id start end
     bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -m2 -M2 -v snps "$VCF" -Ou 2> "$OUT/logs/$tag.bcftools.log" \
       | bcftools view -q "$MAF:minor" -Oz -o "$v" 2>> "$OUT/logs/$tag.bcftools.log"
   fi
-  n=$(bcftools view -H "$v" | wc -l)
+  n=$(bcftools query -f '\n' "$v" | wc -l)
+  if [ "$SETID" = 1 ]; then # e.g. a site both as a biallelic and inside a multiallelic record
+    dup=$(bcftools query -f '%ID\n' "$v" | sort | uniq -d | wc -l)
+    [ "$dup" -eq 0 ] || { echo "$tag FAILED: $dup IDs occur more than once in $v (duplicate records in the VCF)" >&2; return 1; }
+  fi
   if [ "$n" -gt 0 ]; then
     "$PY" "$TRACTOR/scripts/extract_tracts.py" --vcf "$v" --msp "$MSP" --num-ancs 2 \
       --output-dir "$OUT" --compress-output > "$OUT/logs/$tag.extract.log" 2>&1 \
@@ -127,7 +140,7 @@ awk -v d="$OUT" '$3 > 0 {print d "/" $1}' "$OUT/windows.txt" > "$OUT/prefixes.tx
 
 nwin=$(wc -l < "$OUT/windows.txt"); nsnp=$(awk '{s += $3} END {print s + 0}' "$OUT/windows.txt")
 echo "$nwin/$id windows done, $(wc -l < "$OUT/prefixes.txt") with SNPs; $nsnp SNPs after filtering"
-[ -z "$IDS" ] || echo "$nsnp of the $NIDS listed IDs on $CHROM kept; the rest are outside $LO-$HI, absent from the VCF, not biallelic SNPs or below MAF $MAF"
+[ -z "$IDS" ] || echo "$nsnp of the $NIDS listed IDs on $CHROM kept; the rest are outside $LO-$HI, absent from the VCF (multiallelic records split), not SNPs or below MAF $MAF"
 echo "(extract_tracts.py drops sites between MSP windows, so the Tractor files can hold a few fewer)"
 [ $status -eq 0 ] || { echo "some windows FAILED: see the messages above and $OUT/logs"; exit 1; }
 echo "prefixes: $OUT/prefixes.txt"
