@@ -33,13 +33,19 @@
 #      party 2) and checked byte for byte against the generator's own streams. QC on with
 #      use_precomputed_geno_count = true, n=1,000   5 / 1e-9
 #   l  as k, plus PCA (2 PCs; sfgwas reads the PGEN files with plink2)
+#   m  as k, but party 2 lacks 11 SNPs (no rows in its Tractor files), as when one site's data
+#      doesn't cover the shared list: IDs set to CHROM:POS:REF:ALT, each party's VCF made by
+#      tractor_prep.py shared-vcf (party 2 with all-missing placeholder records), the converter
+#      run with --fill-missing-variants at party 2. Checks that the placeholders are exactly
+#      the all-missing SNPs of party 2's genotype counts and that QC removes every one of them
+#      (gmiss 0.1 < party 2's share of the samples)   5 / 1e-9
 #
 # Each scenario directory holds fixture/, config/tractor/, a scripts symlink (QC/PCA
 # shell out to scripts/ relative to the working directory), party logs, oracle.log and
 # notebook.log; the pgen scenarios also data/party*/, laid out as sfkit registers it, and
 # prepare.log. The pgen scenarios need plink2, and python3 with numpy (which sfgwas itself
-# calls to read PGEN files), on the PATH. The script exits non-zero if any run or check
-# fails.
+# calls to read PGEN files), on the PATH; m also needs bcftools, and pandas for
+# tractor_prep.py. The script exits non-zero if any run or check fails.
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -53,12 +59,12 @@ while getopts "o:b:p:j:h" opt; do
     b) BIN=$OPTARG ;;
     p) PY=$OPTARG ;;
     j) JOBS=$OPTARG ;;
-    *) sed -n '2,45p' "$0"; exit 2 ;;
+    *) sed -n '2,48p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l)
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l m)
 
 mkdir -p "$OUTROOT"
 OUTROOT=$(cd "$OUTROOT" && pwd)
@@ -83,6 +89,7 @@ spec() {
     j) echo "-n1 500 -n2 500 -m 40 -nblocks 2 -missing 0.005 -bad-snps 0.1 -rare 0.15|5|1e-9|counts|0" ;;
     k) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
     l) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|2" ;;
+    m) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
     *) return 1 ;;
   esac
 }
@@ -205,22 +212,76 @@ EOF
 # Builds data/party<p> for a pgen scenario the way an sfkit participant does: PGEN files
 # from VCFs, sfgwas's SNP info and genotype count scripts, and the Tractor converter. The
 # converted streams must equal the ones the generator wrote for the same samples.
-prepare_pgen() { # dir
-  local dir=$1 p c b src data delim
+# With "placeholders" (scenario m), party 2 lacks some SNPs and adds placeholders for them,
+# as the runbook's Block D does: its streams are then checked only through the run.
+prepare_pgen() { # dir [placeholders]
+  local dir=$1 ph=${2:-} p c b src data delim tprefix fill
+  local nchr
+  nchr=$(ls "$dir/fixture/party1"/vcf/chr*.vcf | wc -l)
+  if [ -n "$ph" ]; then
+    # IDs as tractor_extract_regions.sh -i sets them, in the VCFs and the Tractor files. Party 2
+    # lacks the second SNP of every odd chromosome; the shared list is party 1's SNPs.
+    for p in 1 2; do
+      src="$dir/fixture/party$p"; mkdir -p "$dir/prep/party$p/tractor"
+      for c in $(seq 1 "$nchr"); do
+        bcftools annotate --set-id '%CHROM:%POS:%REF:%ALT' "$src/vcf/chr$c.vcf" -Oz -o "$dir/prep/party$p/chr$c.vcf.gz" || return 1
+      done
+    done
+    for c in $(seq 1 "$nchr"); do bcftools query -f '%ID\n' "$dir/prep/party1/chr$c.vcf.gz"; done > "$dir/prep/shared_snps.txt"
+    for c in $(seq 1 "$nchr" | awk '$1 % 2'); do
+      bcftools query -f '%ID\n' "$dir/prep/party2/chr$c.vcf.gz" | sed -n 2p
+    done > "$dir/prep/lacking.txt"
+    for p in 1 2; do
+      for f in "$dir/fixture/party$p"/tractor_text/chr*.anc*.txt*; do
+        b=$(basename "$f" .gz)
+        zcat -f "$f" | awk -F'\t' -v OFS='\t' -v p=$p 'NR == FNR {lack[$1] = 1; next}
+          FNR > 1 {$3 = $1 ":" $2 ":" $4 ":" $5; if (p == 2 && ($3 in lack)) next} {print}' \
+          "$dir/prep/lacking.txt" - > "$dir/prep/party$p/tractor/$b" || return 1
+      done
+    done
+  fi
   for p in 1 2; do
     src="$dir/fixture/party$p"; data="$dir/data/party$p"
     mkdir -p "$data/geno"
     delim=""
     [ $p = 2 ] && delim="--id-delim _"  # party 2's samples are named <FID>_<IID>
-    for c in $(seq 1 "$(ls "$src"/vcf/chr*.vcf | wc -l)"); do
+    tprefix="$src/tractor_text/chr%d" fill=""
+    for c in $(seq 1 "$nchr"); do
+      v="$src/vcf/chr$c.vcf"
+      if [ -n "$ph" ]; then
+        v="$dir/prep/party$p/shared.chr$c.vcf.gz"
+        # shellcheck disable=SC2046
+        python3 -I "$REPO/scripts/tractor_prep.py" shared-vcf --vcf "$dir/prep/party$p/chr$c.vcf.gz" \
+          --tractor-prefix "$dir/prep/party$p/tractor/chr$c" --shared "$dir/prep/shared_snps.txt" --out "$v" \
+          $([ $p = 2 ] && echo --placeholders) || return 1
+      fi
       # shellcheck disable=SC2086
-      plink2 --vcf "$src/vcf/chr$c.vcf" $delim --make-pgen --out "$data/geno/ch$c" > /dev/null || return 1
+      plink2 --vcf "$v" $delim --make-pgen --out "$data/geno/ch$c" > /dev/null || return 1
     done
     cp "$src/pheno.txt" "$src/cov.txt" "$src/sample_keep.txt" "$data/" || return 1
     python3 "$REPO/scripts/createSnpInfoFiles.py" "$data/geno/ch%d" "$data" || return 1
     python3 "$REPO/scripts/computeGenoCounts.py" "$data/geno/ch%d" "$data/sample_keep.txt" "$data" || return 1
-    python3 -I "$REPO/scripts/convert_tractor_to_blocks.py" --tractor-prefix "$src/tractor_text/chr%d" \
-      --geno-prefix "$data/geno/ch%d" --data-path "$data" --anc1-hapcount || return 1
+    if [ -n "$ph" ]; then
+      tprefix="$dir/prep/party$p/tractor/chr%d"
+      cmp "$data/snp_ids.txt" "$dir/prep/shared_snps.txt" || { echo "party $p: snp_ids.txt is not the shared list"; return 1; }
+      if [ $p = 2 ]; then
+        fill=--fill-missing-variants
+        cat "$dir/prep/party2"/shared.chr*.placeholders.txt | sort > "$dir/prep/placeholders.txt"
+        sort "$dir/prep/lacking.txt" | cmp - "$dir/prep/placeholders.txt" || { echo "placeholders differ from the SNPs party 2 lacks"; return 1; }
+        # the runbook's check: exactly the placeholders are missing in every sample
+        awk -v n="$(wc -l < "$data/sample_keep.txt")" '
+          FILENAME == ARGV[1] {ph[$1] = 1; np++; next}
+          FNR == 1 {for (i = 1; i <= NF; i++) {if ($i == "ID") id = i; if ($i == "MISSING_CT") m = i}; next}
+          ($id in ph) {seen++; if ($m != n) bad++; next}
+          $m == n {other++}
+          END {printf "placeholders: %d listed, %d in the counts, %d not missing in all %d samples; other all-missing SNPs: %d\n", np, seen, bad, n, other
+               exit !(np > 0 && seen == np && bad == 0 && other == 0)}' "$dir/prep/placeholders.txt" "$data"/chr*.gcount || return 1
+      fi
+    fi
+    # shellcheck disable=SC2086
+    python3 -I "$REPO/scripts/convert_tractor_to_blocks.py" --tractor-prefix "$tprefix" \
+      --geno-prefix "$data/geno/ch%d" --data-path "$data" --anc1-hapcount $fill || return 1
+    [ -n "$fill" ] && continue
     for b in $(seq 0 $(( $(wc -l < "$data/chrom_sizes.txt") - 1 ))); do
       cmp "$data/tractor/anc0.hapcount.$b.bin" "$src/tractor_a.$b.bin" &&
         cmp "$data/tractor/anc0.dosage.$b.bin" "$src/tractor_amr.$b.bin" &&
@@ -238,8 +299,14 @@ run_one() { # name index
   # shellcheck disable=SC2086
   (cd "$REPO" && go run ./scripts/gen_tractor_fixture -out "$dir/fixture" $flags) > "$dir/fixture.log" 2>&1 || { echo "$name: fixture generation failed"; return 1; }
   if [ "$qc" = pgen ]; then
-    prepare_pgen "$dir" > "$dir/prepare.log" 2>&1 || { echo "$name: pgen data preparation FAILED; see $dir/prepare.log"; return 1; }
-    echo "$name: pgen data prepared by plink2, createSnpInfoFiles.py, computeGenoCounts.py and the converter; streams match the generator's"
+    local ph=""
+    [ "$name" = m ] && ph=placeholders
+    prepare_pgen "$dir" $ph > "$dir/prepare.log" 2>&1 || { echo "$name: pgen data preparation FAILED; see $dir/prepare.log"; return 1; }
+    if [ -n "$ph" ]; then
+      echo "$name: pgen data prepared with tractor_prep.py shared-vcf; $(grep '^placeholders:' "$dir/prepare.log"); party 1's streams match the generator's"
+    else
+      echo "$name: pgen data prepared by plink2, createSnpInfoFiles.py, computeGenoCounts.py and the converter; streams match the generator's"
+    fi
   fi
   write_configs "$dir" "$idx" "$flags" "$thr" "$tol" "$qc" "$npcs"
   ln -sfn "$REPO/scripts" "$dir/scripts"
@@ -254,6 +321,14 @@ run_one() { # name index
   local elapsed=$(( $(date +%s) - start ))
   if [ $rc -ne 0 ]; then echo "$name: protocol run FAILED (exit $rc, ${elapsed}s); see $dir/party*.log"; return 1; fi
 
+  local phrc=0
+  if [ "$name" = m ]; then
+    # QC must remove every placeholder: gkeep.txt is over the shared list, in snp_ids.txt order.
+    paste "$dir/data/party1/snp_ids.txt" "$dir/cache/party1/gkeep.txt" | awk -F'\t' '
+      NR == FNR {ph[$1] = 1; np++; next} ($1 in ph) {seen++; kept += $2}
+      END {printf "    QC: %d of %d placeholders removed\n", seen - kept, np; exit !(np > 0 && seen == np && kept == 0)}' \
+      "$dir/prep/placeholders.txt" - || phrc=1
+  fi
   local orc=0
   (cd "$REPO" && SFGWAS_TRACTOR_RUN_DIR="$dir" go test ./tests/e2e_tests/ -run 'TestTractorOracle$' -count=1 -v) > "$dir/oracle.log" 2>&1 || orc=1
   if grep -q -- "--- SKIP" "$dir/oracle.log"; then orc=1; echo "$name: oracle SKIPPED (no output?)"; fi
@@ -265,7 +340,7 @@ run_one() { # name index
   echo "$name: run ${elapsed}s, oracle $([ $orc -eq 0 ] && echo PASS || echo FAIL), notebook $nb"
   grep -h "phenotype .*compared" "$dir/oracle.log" | sed 's/^ *tractor_oracle_test.go:[0-9]*: /    oracle: /'
   [ -f "$dir/notebook.log" ] && grep -h "pheno " "$dir/notebook.log" | sed 's/^/    notebook:/'
-  [ $orc -eq 0 ] && [ $nrc -eq 0 ]
+  [ $orc -eq 0 ] && [ $nrc -eq 0 ] && [ $phrc -eq 0 ]
 }
 
 status=0

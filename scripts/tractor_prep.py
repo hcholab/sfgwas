@@ -6,7 +6,8 @@ Subcommands (run each with -h for details):
            (.psam [+ sample_keep.txt] + pheno.txt + cov.txt, whose rows follow the .psam
            order filtered by sample_keep, as plink2 --keep --indiv-sort none emits them).
            Also writes <out>.cols.sh with PHENOS=... and COVS=... (constant covariate
-           columns left out) for the later steps.
+           columns left out) for the later steps. --qpc appends the PCs of a common-variant
+           SF-GWAS run (its Qpc.txt) as the last covariates.
   split    Picks samples present in both the genotypes (a VCF sample list or hapdose
            files) and the table (complete rows) and splits them at random into parties:
            party<p>.ids and all.ids (genotype order, for bcftools view -S). With --msp it
@@ -25,14 +26,25 @@ Subcommands (run each with -h for details):
            pheno.txt/cov.txt for sfgwas (rows in --samples order), a scaled table (for the
            sfgwas subcommand and tractor_plaintext.py), or both. Then checks each column's
            range per sample group, because the protocol's accuracy depends on it.
+  shared-vcf  Writes one chromosome's VCF holding exactly the shared SNPs, sorted by
+           position, REF and ALT, so that every party's PGEN lists the same SNPs in the
+           same order. It stops if this party's Tractor files lack a shared SNP, unless
+           --placeholders, which adds all-missing records for those SNPs instead (the
+           pooled missingness QC then removes them, provided gmiss < that party's share of
+           the samples; for parties that can't share which SNPs they lack).
+  pilot    Picks a fixed slice of a public SNP list (the middle SNPs of every chromosome),
+           so that every party extracts the same pilot SNPs.
 
 tractor_plaintext.py must sit in the same directory (its file readers are reused).
 """
 import argparse
 import os
 import re
+import shlex
 import socket
+import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -83,13 +95,37 @@ def keep_filter(ids, keep_path):
     return [p for p in ids if p[1] in keep]
 
 
+def read_qpc(path, n_samples, group):
+    """Qpc.txt as sfgwas's PCA writes it: one comma-separated row per PC, one column per sample of
+    the party (its samples after QC, in data order). Returns one row per sample, one column per PC."""
+    rows = [l.strip().rstrip(",") for l in open(path) if l.strip()]
+    pcs = [re.split(r"[,\s]+", r) for r in rows]
+    if not pcs:
+        sys.exit(f"{path} is empty")
+    counts = sorted({len(r) for r in pcs})
+    if counts != [n_samples]:
+        sys.exit(f"{path} has {'/'.join(map(str, counts))} values per row (PC), but group {group} has {n_samples} "
+                 "samples. Its columns are the samples the common-variant GWAS kept, in pheno.txt/cov.txt order; "
+                 "they can only be matched if that GWAS used these same pheno/cov rows and dropped no samples in QC.")
+    try:
+        vals = np.array(pcs, dtype=float)
+    except ValueError:
+        sys.exit(f"{path} has a non-numeric value")
+    if not np.isfinite(vals).all():
+        sys.exit(f"{path} has a non-finite value")
+    return [list(r) for r in zip(*pcs)], len(pcs)
+
+
 def cmd_table(a):
     n_groups = len(a.pheno)
     if len(a.cov) != n_groups:
         sys.exit("give one --cov per --pheno")
     if len(a.psam) not in (1, n_groups) or (a.keep and len(a.keep) not in (1, n_groups)):
         sys.exit("give one --psam (and --keep) in total, or one per --pheno")
+    if a.qpc and len(a.qpc) != n_groups:
+        sys.exit("give one --qpc per --pheno")
     ids_all, P, C = [], [], []
+    ncov_files, npc = None, None
     for g in range(n_groups):
         psam = a.psam[g if len(a.psam) > 1 else 0]
         ids = read_psam(psam)
@@ -104,6 +140,13 @@ def cmd_table(a):
         for name, rows in (("pheno", p), ("cov", c)):
             if len({len(r) for r in rows}) != 1:
                 sys.exit(f"{name} file of group {g + 1} has rows with different column counts")
+        ncov_files = len(c[0])
+        if a.qpc:
+            pcs, k = read_qpc(a.qpc[g], len(ids), g + 1)
+            if npc is not None and k != npc:
+                sys.exit(f"{a.qpc[g]} has {k} PCs, an earlier --qpc {npc}")
+            npc = k
+            c = [row + pc for row, pc in zip(c, pcs)]
         ids_all += [i for _, i in ids]
         P += p
         C += c
@@ -125,6 +168,8 @@ def cmd_table(a):
     with open(f"{a.out}.cols.sh", "w") as f:
         f.write(f"PHENOS={','.join(pnames)}\nCOVS={','.join(covs)}\n")
     print(f"{a.out}: {len(df)} samples, phenotypes {pnames}, covariates {cnames}")
+    if npc:
+        print(f"  {cnames[ncov_files]}..{cnames[-1]} are the {npc} PCs from --qpc, after cov.txt's {ncov_files} columns")
     if const:
         print(f"  constant covariate column(s) left out of COVS (an intercept is added): {const}")
     nbad = int(num.isna().any(axis=1).sum())
@@ -576,6 +621,155 @@ def cmd_scale(a):
               "never taken from this data.")
 
 
+VARIANT_ID = re.compile(r"[^: \t]+:([0-9]+):([^: \t]+):([^: \t]+)")
+
+
+def read_id_list(path):
+    """One CHROM:POS:REF:ALT per line (as tractor_extract_regions.sh -i sets them); blank lines skipped."""
+    ids = [l.strip() for l in open(path) if l.strip()]
+    bad = [i for i in ids if not VARIANT_ID.fullmatch(i)]
+    if bad:
+        sys.exit(f"{path}: {len(bad)} line(s) are not CHROM:POS:REF:ALT, e.g. {bad[:3]}")
+    if len(set(ids)) != len(ids):
+        sys.exit(f"{path} lists IDs more than once")
+    return ids
+
+
+def id_order(vid):
+    """The canonical SNP order: position, then REF, then ALT (bcftools sort's order for one chromosome)."""
+    pos, ref, alt = VARIANT_ID.fullmatch(vid).groups()
+    return int(pos), ref, alt
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, **kw)
+    if r.returncode:
+        sys.exit(f"failed (exit {r.returncode}): {' '.join(cmd)}")
+    return r
+
+
+def cmd_shared_vcf(a):
+    if os.path.exists(a.out):
+        sys.exit(f"{a.out} already exists")
+    placeholders_out = a.placeholders_out or re.sub(r"\.vcf(\.gz)?$", "", a.out) + ".placeholders.txt"
+    hap = find_file(a.tractor_prefix, 0, "hapcount")
+    # The Tractor file decides what this party has: extract_tracts.py leaves out VCF sites that no
+    # MSP window covers, so a SNP can be in the VCF but not in the streams.
+    cut = subprocess.run(["bash", "-c", f"set -o pipefail; zcat -f {shlex.quote(hap)} | cut -f1,3"],
+                         capture_output=True, text=True)
+    if cut.returncode:
+        sys.exit(f"could not read {hap}: {cut.stderr.strip()}")
+    lines = cut.stdout.splitlines()
+    if not lines or lines[0].split("\t") != ["CHROM", "ID"]:
+        sys.exit(f"{hap}: expected a header line starting CHROM POS ID")
+    rows = [l.split("\t") for l in lines[1:]]
+    chroms = sorted({r[0] for r in rows})
+    if len(chroms) != 1:
+        sys.exit(f"{hap}: expected one chromosome, found {chroms[:5]}")
+    chrom = chroms[0]
+    have = {r[1] for r in rows}
+    shared = sorted((i for i in read_id_list(a.shared) if i.split(":", 1)[0] == chrom), key=id_order)
+    if not shared:
+        sys.exit(f"{a.shared} lists no IDs on {chrom}")
+    covered = [i for i in shared if i in have]
+    missing = [i for i in shared if i not in have]
+    if missing and not a.placeholders:
+        sys.exit(f"{chrom}: {len(missing)} of the {len(shared)} shared SNPs are not in {hap}, e.g. {missing[:3]}. "
+                 "The shared list must be the intersection of every party's Tractor IDs (or pass --placeholders "
+                 "to add all-missing records for the SNPs this party lacks).")
+
+    with tempfile.TemporaryDirectory(dir=a.tmp_dir or os.path.dirname(os.path.abspath(a.out))) as tmp:
+        with open(os.path.join(tmp, "covered.ids"), "w") as f:
+            f.writelines(i + "\n" for i in covered)
+        vcf = os.path.abspath(a.vcf)
+        # bcftools reads the ID file named in the expression relative to the working directory
+        run(["bcftools", "view", "-i", "ID=@covered.ids", vcf, "-Ob", "-o", "covered.bcf"], cwd=tmp)
+        header = run(["bcftools", "view", "-h", vcf], capture_output=True, text=True).stdout
+        nsamples = len(header.rstrip("\n").split("\n")[-1].split("\t")) - 9
+        if nsamples < 1:
+            sys.exit(f"{a.vcf} has no samples")
+        parts = ["covered.bcf"]
+        if missing:
+            tail = "\tGT" + "\t./." * nsamples + "\n"
+            p = subprocess.Popen(["bcftools", "view", "-Ob", "-o", "placeholders.bcf"], cwd=tmp,
+                                 stdin=subprocess.PIPE, text=True)
+            p.stdin.write(header)
+            for i in missing:
+                _, pos, ref, alt = i.split(":")
+                p.stdin.write(f"{chrom}\t{pos}\t{i}\t{ref}\t{alt}\t.\t.\t.{tail}")
+            p.stdin.close()
+            if p.wait():
+                sys.exit("bcftools failed on the placeholder records")
+            parts.append("placeholders.bcf")
+        with open(os.path.join(tmp, "concat.log"), "w") as log:
+            cat = subprocess.Popen(["bcftools", "concat", "--no-version", "-Ou"] + parts, cwd=tmp,
+                                   stdout=subprocess.PIPE, stderr=log)
+            sort = subprocess.run(["bcftools", "sort", "-m", a.sort_memory, "-T", os.path.join(tmp, "sort.XXXXXX"),
+                                   "-Oz", "-o", os.path.abspath(a.out) + ".part"], stdin=cat.stdout,
+                                  stderr=subprocess.PIPE, text=True)
+            cat.stdout.close()
+            cat_rc = cat.wait()
+        if cat_rc or sort.returncode:
+            sys.exit(f"bcftools concat/sort failed: {open(os.path.join(tmp, 'concat.log')).read().strip()} "
+                     f"{sort.stderr.strip()}")
+    part = a.out + ".part"
+    got = run(["bcftools", "query", "-f", "%ID\n", part], capture_output=True, text=True).stdout.split()
+    if got != shared:
+        os.remove(part)
+        if sorted(got) != sorted(shared):
+            sys.exit(f"{chrom}: the VCF gave {len(got) - len(missing)} records for the {len(covered)} shared SNPs "
+                     f"in {hap}; every Tractor variant must be in {a.vcf}, once")
+        k = next(j for j, (x, y) in enumerate(zip(got, shared)) if x != y)
+        sys.exit(f"{chrom}: bcftools sort put {got[k]} where position/REF/ALT order puts {shared[k]}; every party "
+                 "needs the same SNP order (a bcftools older than 1.13 may not order by allele)")
+    os.replace(part, a.out)
+    if a.placeholders:
+        with open(placeholders_out, "w") as f:
+            f.writelines(i + "\n" for i in missing)
+    # These counts describe this party's data: they stay on this machine.
+    print(f"{chrom}: {len(shared)} shared SNPs -> {a.out}, {nsamples} samples"
+          + (f"; {len(missing)} of them all-missing placeholders (listed in {placeholders_out})" if a.placeholders else ""))
+
+
+def cmd_pilot(a):
+    ids = read_id_list(a.list)
+    by_chrom = {}
+    for i in ids:
+        by_chrom.setdefault(i.split(":", 1)[0], []).append(i)
+    numbered = {}
+    for name in by_chrom:
+        m = re.fullmatch(r"(?:chr)?([0-9]+)", name)
+        if m and 1 <= int(m.group(1)) <= 22:
+            numbered[int(m.group(1))] = name
+    absent = [c for c in range(1, 23) if c not in numbered]
+    if absent:
+        sys.exit(f"{a.list} has no IDs on chromosome(s) {absent}: sfkit's helper scripts need all of 1-22")
+    other = sorted(set(by_chrom) - set(numbered.values()))
+    if other:
+        print(f"chromosomes other than 1-22 left out: {other}")
+    pilot, ranges = [], []
+    for c in range(1, 23):
+        name = numbered[c]
+        snps = sorted((i for i in by_chrom[name]
+                       if all(len(x) == 1 and x in "ACGT" for x in VARIANT_ID.fullmatch(i).groups()[1:])), key=id_order)
+        start = max(0, len(snps) // 2 - a.per_chrom // 2)
+        take = snps[start:start + a.per_chrom]
+        if not take:
+            sys.exit(f"{a.list} has no SNPs (one-base REF and ALT) on {name}")
+        lo, hi = id_order(take[0])[0], id_order(take[-1])[0]
+        pilot += take
+        ranges.append((c, name, lo, hi, len(take)))
+    with open(a.out, "w") as f:
+        f.writelines(i + "\n" for i in pilot)
+    with open(a.ranges_out, "w") as f:
+        f.write("chrom\tname\tstart\tend\tsnps\n")
+        f.writelines(f"{c}\t{n}\t{lo}\t{hi}\t{k}\n" for c, n, lo, hi, k in ranges)
+    print(f"{a.out}: {len(pilot)} SNPs, the middle {a.per_chrom} SNPs of each chromosome's list "
+          f"(by position); {a.ranges_out}: each chromosome's range, for tractor_extract_regions.sh -b/-e")
+    for c, n, lo, hi, k in ranges:
+        print(f"  {n}: {k} SNPs, {lo}-{hi} ({(hi - lo) / 1e6:.2f} Mb)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -586,7 +780,12 @@ def main():
     t.add_argument("--pheno", nargs="+", required=True, help="pheno.txt file(s), no header, no ID column")
     t.add_argument("--cov", nargs="+", required=True, help="cov.txt file(s), no header, no ID column")
     t.add_argument("--pheno-names", help="comma-separated names for the pheno.txt columns (default pheno1,...)")
-    t.add_argument("--cov-names", help="comma-separated names for the cov.txt columns (default cov1,...)")
+    t.add_argument("--cov-names", help="comma-separated names for the cov.txt columns, PCs included (default "
+                                       "cov1,...)")
+    t.add_argument("--qpc", nargs="*", default=[],
+                   help="Qpc.txt file(s) from a common-variant SF-GWAS run, one per --pheno: its PCs (one row per "
+                        "PC, one comma-separated column per sample, in pheno/cov row order) are appended as the "
+                        "last covariate columns")
     t.add_argument("--out", required=True)
 
     def common(p):
@@ -647,9 +846,30 @@ def main():
     sc.add_argument("--out", help="write the selected samples' rows of the table here, every column, with the "
                                   "scales.tsv columns scaled")
 
+    v = sub.add_parser("shared-vcf", help="one chromosome's VCF of exactly the shared SNPs, in canonical order")
+    v.add_argument("--vcf", required=True, help="the chromosome's filtered VCF (tractor_out/chr<N>/vcf/r001.vcf.gz)")
+    v.add_argument("--tractor-prefix", required=True,
+                   help="its Tractor output prefix (tractor_out/chr<N>/r001): the anc0.hapcount file's IDs are the "
+                        "SNPs this party has")
+    v.add_argument("--shared", required=True, help="shared_snps.txt: CHROM:POS:REF:ALT per line, all chromosomes")
+    v.add_argument("--out", required=True, help="output .vcf.gz (must not exist)")
+    v.add_argument("--placeholders", action="store_true",
+                   help="add an all-missing record for every shared SNP this party lacks (without it, any such "
+                        "SNP is an error)")
+    v.add_argument("--placeholders-out", help="with --placeholders: where to list the placeholder IDs (default "
+                                               "<out>.placeholders.txt)")
+    v.add_argument("--tmp-dir", help="for bcftools sort's temporary files (default: the output's directory)")
+    v.add_argument("--sort-memory", default="2G", help="bcftools sort -m (default 2G)")
+
+    pl = sub.add_parser("pilot", help="a fixed slice of a public SNP list, for a pilot run")
+    pl.add_argument("--list", required=True, help="the list both parties hold (CHROM:POS:REF:ALT per line)")
+    pl.add_argument("--per-chrom", type=int, default=2000, help="SNPs per chromosome (default 2000)")
+    pl.add_argument("--out", required=True, help="the pilot's IDs, for tractor_extract_regions.sh -k")
+    pl.add_argument("--ranges-out", required=True, help="per chromosome: number, name, first and last position")
+
     a = ap.parse_args()
     {"table": cmd_table, "split": cmd_split, "sfgwas": cmd_sfgwas, "compare": cmd_compare,
-     "scale": cmd_scale}[a.cmd](a)
+     "scale": cmd_scale, "shared-vcf": cmd_shared_vcf, "pilot": cmd_pilot}[a.cmd](a)
 
 
 if __name__ == "__main__":
