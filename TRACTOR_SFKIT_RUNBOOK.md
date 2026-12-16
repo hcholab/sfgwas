@@ -2,7 +2,7 @@
 
 This runbook is for a real multi-party run through sfkit: each data party on its own VM, study type `SF-GWAS-TRACTOR`. It collects everything learned from the AoU workbench tests of Nov 16–26, 2026, and the sfkit integration of Nov 12, 2026.
 
-Sections 2–5 and 7 are for whoever prepares one data party's inputs; each party follows them independently. Section 6 is for the party that defines the SNP list (MVP), and sections 0 and 1 are for the study lead.
+Sections 2–5 and 7 are for whoever prepares one data party's inputs; each party follows them independently. Sections 0 and 1 are for the study lead. Section 6 is the only exchange between the parties: MVP sends the list of candidate SNPs its files cover, and AoU sends back the intersection. Until then neither party needs anything from the other: the candidate list comes from the common-variant run's own outputs, identical at both, so each party can run Blocks A–C (and the pilot) on its own schedule.
 
 **What has been rehearsed (Nov 30, 2026, on the lab server):**
 - Steps 1–11 as written below ran on a mock two-party dataset: 22 chromosomes, five-way G-nomix-style MSPs, and SF-GWAS-style `.psam`/`pheno.txt`/`cov.txt`.
@@ -14,6 +14,7 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
   - Blocks A–D as written, the intersection included, ran on the mock parties of Nov 30, with candidate lists from fake common-variant `.pvar` files and random PCs. One party lacked 20 of the other's SNPs. The pilot path was run too.
   - Both data folders then went through sfkit's `register_data`, config writing and three-party run. The fingerprints matched, and the 7,992 valid SNPs matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
   - The placeholder alternative (appendix) passed scenario m of `scripts/run_tractor_scenarios.sh` and the same sfkit run.
+- The block scripts of `scripts/tractor_sfkit/` (2026-12-16) replaced the inline blocks unchanged, apart from the wrappers that read the settings and write the logs. On the same mock parties as the `gkeep.txt` rehearsal below, Blocks A–D and the intersection gave byte-identical outputs: the same fingerprints, and data files equal apart from bcftools header lines naming paths and dates. A rerun of one chromosome (`blockB.sh <settings> 21`) and the pilot path also ran.
 - Candidates filtered by the common-variant run's `gkeep.txt`, with `skip_qc` true (2026-12-15): Blocks A–D on the same mock parties with a mock `gkeep.txt`, then sfkit's `register_data`, config writing and three-party run. Step 0 kept exactly the IDs marked 1, with the same md5 at both parties, and stopped on a `gkeep.txt` of the wrong length or with other values. The study skipped QC, all 7,808 shared SNPs came back, and the 6,852 valid ones matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
 
 **Not rehearsed:**
@@ -27,7 +28,7 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
 ## 0. Before anyone preps: code and image (study lead)
 
 State on 2026-12-14:
-- **sfgwas:** branch `tractor-fixes` on GitHub; a7d7f53 has `tractor_extract_regions.sh -k` with multiallelic splitting. The list flow below also needs `tractor_prep.py table --qpc`, `shared-vcf` and `pilot`, which are in e11a26d (2026-12-15). Every party checks out the same commit, at or after e11a26d; the study lead says which.
+- **sfgwas:** branch `tractor-fixes` on GitHub; a7d7f53 has `tractor_extract_regions.sh -k` with multiallelic splitting. The list flow below also needs `tractor_prep.py table --qpc`, `shared-vcf` and `pilot`, which are in e11a26d (2026-12-15). Every party checks out the same commit, at or after e11a26d; the study lead says which. The block scripts in `scripts/tractor_sfkit/` (section 4) came after 852beb7, on 2026-12-16: the commit must include them.
 - **Image:** `ghcr.io/hcholab/sfkit@sha256:39947749a9ee6d776672443dd5707e7ab25a60872f9fed18c4f5cab394068116`, built from sfkit `tractor` (7b90550, which pins sfgwas 7a5649c). Use the digest: the `:tractor` tag is rebuilt on every push to that branch.
 - **Every party, CP0 included, must run the same image**, because the Tractor branch changed the CKKS key setup. CP0 takes the website's image, `:tractor`, so nobody pushes to sfkit `tractor` while the study runs.
 - **Website:** dev.yale.sfkit.org. Its `SFKIT_CLI_IMAGE` is `:tractor`, set by hand; a push to `dev-yale` resets it to `:dev`. The site's instructions show other images and `install.sh` (the latest release, without Tractor), so participants use the digest above.
@@ -113,8 +114,14 @@ Plan about 1.2 TB of disk for AoU at full scale. The workbench VM had 92 GB free
 
 Time, at AoU scale (rough):
 - **Block B, extraction:** `extract_tracts.py` took 0.03 s per variant at 10k samples and 0.22 s at 40k (measured on the lab server). At 23k samples that is ~0.1 s, so ~8 M variants ≈ 230 job-hours: about 15–20 h on 16 vCPUs, bounded by chr1/chr2.
+  - A synthetic test on 2026-12-16, on the same server, measured about 4× more: 0.11 s per variant at 10k samples and 0.43 s at 23k. Time the pilot's Block B on your own VM (its log has each chromosome's SNP count) before sizing the full run.
+  - Each chromosome job runs on one core, so `JOBS` = 12 cores is about the useful maximum: chr1 alone is about 8% of the SNPs.
 - **Step 10, converter:** about 2 h. Measured: 3,000 SNPs × 23,018 samples × 3 streams in 2.7 s, 0.9 GB RAM.
 - **Secure run:** about 8–9 h by linear extrapolation from chr22. Memory: see the note at the end of section 7.
+
+Memory, per party (measured 2026-12-16 on synthetic data with 23,018 samples and chr1's share of the list, 1.2M IDs):
+- **Block B:** under 0.5 GB per chromosome job, so a few GB at `JOBS` = 12. `extract_tracts.py` streams one VCF line at a time and stayed at 20 MB, whatever the SNP count. The bcftools stages took at most 80 MB each, the largest being the ID filter, and sorting the ID list up to 170 MB. A machine with 8–16 GB of RAM is enough for Block B; its cost is CPU time.
+- **Block D:** each of the `JOBS` parallel jobs runs `bcftools sort` (up to 2 GB), then `plink2 --memory 4000`, so allow `JOBS` × 4 GB. On a smaller machine, lower `JOBS` in the settings file before Block D. The converter streams through memory maps (0.9 GB in the measurement above).
 
 Use `tmux` so the jobs survive a closed browser tab.
 
@@ -138,8 +145,13 @@ chmod -R a-w ~/tractor_real/input && ls -lh ~/tractor_real/input
 ```
 `posterior.npz`, `qc.zip` and the QC summaries are not needed.
 
-## 4. Settings (paste in every new terminal; edit the marked lines)
+## 4. Settings (one file per party; edit the marked lines)
 
+The prep runs as scripts from the sfgwas checkout, in `scripts/tractor_sfkit/`: `blockA.sh` to `blockD.sh`, `intersect.sh` and `pilot.sh`. Each takes this party's settings file as its first argument and writes its log into `$W`. Every party runs the same scripts from the same commit (section 0), so only the settings file is party-specific. Copy the template once, then edit the lines marked `EDIT`:
+```
+mkdir -p ~/tractor_real && cp ~/sfgwas/scripts/tractor_sfkit/settings.sh ~/tractor_real/settings.sh
+```
+The template:
 ```
 export REPO=~/sfgwas TRACTOR=~/Tractor
 export W=~/tractor_real; export IN=$W/input
@@ -152,63 +164,25 @@ export CV_PVAR_PATTERN='cv.chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # E
 export LIST=$W/prep/cv_list.txt JOBS=12
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
-mkdir -p $W/prep && cd $W/prep
-bash -c 'command -v bcftools plink2 python3'                           # all three must print a path
+# Pilot (section 8): set W above to a separate folder (W=~/tractor_pilot), then uncomment:
+# export PILOT=1 LIST=$W/prep/pilot_ids.txt
 ```
 - **`KEEP`:** set `KEEP=` (empty) if `pheno.txt` has a row for every `.psam` sample.
-- **`bcftools` missing from the last line's output:** the scripts can't see it, typically because it's an alias. Run `type -a bcftools` and add its directory to `PATH`.
+- **Tools:** every script first checks that `bcftools`, `plink2` and `python3` are on `PATH`. If one isn't found though it works in your terminal, it is typically an alias, which scripts can't see. Run `type -a bcftools` and add its directory to `PATH` in the settings file.
+- **In a terminal:** `source ~/tractor_real/settings.sh` gives you the same variables (`$W`, `$PARTY`, …) for the commands outside the scripts.
 - **`LIST`:** the SNPs to extract. The pilot (section 8) points it at `pilot_ids.txt`.
 
 ## 5. Phase 1: checks, two-way MSPs, samples, tract extraction (each data party)
 
 **Block A: checks, MSP recoding, sample choice** (minutes). It stops at the first problem.
 ```
-bash <<'BLOCK_A' 2>&1 | tee $W/blockA.log
-set -euo pipefail
-cd $W/prep
-# step 0: the candidate SNP list = the common-variant run's SNPs that passed its QC, the same file at every party
-for c in $(seq 1 22); do grep -v '^#' $IN/$(printf "$CV_PVAR_PATTERN" $c) | cut -f3; done > cv_all.txt
-[ "$(wc -l < cv_all.txt)" = "$(wc -l < $GKEEP)" ] || { echo "gkeep.txt needs one line per .pvar SNP: wrong run?"; exit 1; }
-paste cv_all.txt $GKEEP | awk '$2 != "0" && $2 != "1" {bad = 1; exit} $2 == "1" {print $1} END {exit bad}' > cv_list.txt \
-  || { echo "gkeep.txt must hold only 0 and 1 lines"; exit 1; }
-echo "candidate SNPs: $(wc -l < cv_list.txt) of the $(wc -l < cv_all.txt) in the .pvar files"; md5sum cv_list.txt
-# step 1: checks
-ref=$(bcftools query -l $IN/$(printf "$VCF_PATTERN" 1) | md5sum)
-for c in $CHROMS; do
-  v=$IN/$(printf "$VCF_PATTERN" $c); m=$IN/$(printf "$MSP_PATTERN" $c)
-  [ "$(bcftools query -l $v | md5sum)" = "$ref" ] || { echo "chr$c: VCF samples differ from chr1's"; exit 1; }
-  [ "$(zcat $m | head -2 | grep -c '^#')" = 2 ] || { echo "chr$c: the MSP must have exactly 2 header lines"; exit 1; }
-  hdr=$(zcat $m | head -1 || true)
-  echo "$hdr" | grep -q "AFR=$AFR_CODE\b" || { echo "chr$c: AFR is not code $AFR_CODE in: $hdr"; exit 1; }
-  echo "chr$c  VCF chromosome: $(bcftools index -s $v | cut -f1 | head -1)  MSP chromosome: $(zcat $m | awk -F'\t' '!/^#/ {print $1; exit}')"
-done
-echo "$hdr"
-# step 2: two-way MSPs (AFR -> 0, every other code -> 1), chromosome renamed to the VCF's
-TO=$(for d in 0 1 2 3 4 5 6 7 8 9; do [ $d = $AFR_CODE ] && printf 0 || printf 1; done)
-mkdir -p msp2
-for c in $CHROMS; do
-  v=$IN/$(printf "$VCF_PATTERN" $c); m=$IN/$(printf "$MSP_PATTERN" $c)
-  vc=$(bcftools index -s $v | cut -f1 | head -1)
-  { printf '#Subpopulation order/codes: AFR=0\tnonAFR=1\n'
-    zcat $m | sed -n 2p
-    paste <(zcat $m | tail -n +3 | cut -f1-6 | awk -F'\t' -v OFS='\t' -v c=$vc '{$1 = c; print}') \
-          <(zcat $m | tail -n +3 | cut -f7- | tr 0123456789 $TO)
-  } > msp2/chr$c.tsv
-done
-echo "MSP chromosomes now: $(grep -hv '^#' msp2/chr*.tsv | cut -f1 | sort -u | tr '\n' ' ')"
-# step 3: pheno/cov table keyed by sample ID; samples = in the VCF with a complete row
-python3 -I $REPO/scripts/tractor_prep.py table --psam $PSAM --keep $KEEP --pheno $PHENO --cov $COV --qpc $QPC \
-  --out pheno_cov.tsv
-source pheno_cov.tsv.cols.sh
-bcftools query -l $IN/$(printf "$VCF_PATTERN" 1) > vcf_samples.txt && mkdir -p split
-for c in $CHROMS; do
-  python3 -I $REPO/scripts/tractor_prep.py split --vcf-samples vcf_samples.txt --table pheno_cov.tsv \
-    --phenocol $PHENOS --covarcollist $COVS --n 0 --parties 1 --out-dir split \
-    --msp msp2/chr$c.tsv --msp-out msp2/chr$c.sub.tsv > split/chr$c.log
-done
-cat split/chr1.log
-BLOCK_A
+bash ~/sfgwas/scripts/tractor_sfkit/blockA.sh ~/tractor_real/settings.sh
 ```
+Log: `$W/blockA.log`. Its steps, as commented in the script:
+- **Step 0:** the candidate list `cv_list.txt`, the `.pvar` IDs whose `gkeep.txt` line is 1.
+- **Step 1:** per chromosome, checks that the VCF has chr1's samples, that the MSP has two header lines, and that its header gives AFR the code `AFR_CODE`.
+- **Step 2:** the two-way MSPs `msp2/chr*.tsv` (AFR → 0, every other code → 1), with the VCF's chromosome name.
+- **Step 3:** the pheno/cov table `pheno_cov.tsv` with the PCs appended, and the sample choice: `split/all.ids` and the MSPs cut to it, `msp2/chr*.sub.tsv`.
 What to check in the output:
 - **Candidate list:** its md5 must match every other party's. Its IDs must use the VCFs' chromosome names (`chr22:…` vs `22:…`). The count is the SNPs that passed the common-variant run's QC, a fraction of the `.pvar` total; it decides the run's size (section 2).
 - **PCs:** `table` says which covariate columns hold the PCs (here `cov5`..`cov14`). It stops if `Qpc.txt` doesn't have one value per sample.
@@ -219,55 +193,32 @@ What to check in the output:
 
 **Block B: tract extraction** of the listed SNPs, one job per chromosome (hours). Run it in `tmux`.
 ```
-bash <<'BLOCK_B' 2>&1 | tee -a $W/blockB.log
-set -euo pipefail
-cd $W/prep && mkdir -p tractor_out
-md5sum $LIST
-for c in $CHROMS; do
-  if [ -n "${PILOT:-}" ]; then awk -F'\t' -v c=$c '$1 == c {print $1, "-b", $3, "-e", $4}' pilot_ranges.tsv; else echo $c; fi
-done > extract_jobs.txt
-xargs -P $JOBS -L 1 bash -c 'c=$1; shift
-  $REPO/scripts/tractor_extract_regions.sh -v $IN/$(printf "$VCF_PATTERN" $c) -m msp2/chr$c.sub.tsv \
-    -s split/all.ids -t $TRACTOR -o tractor_out/chr$c -q 0 -w 1000000000 -j 1 -i -k $LIST "$@" \
-    > tractor_out/chr$c.log 2>&1 && echo "chr$c: $(grep "listed IDs" tractor_out/chr$c.log)" \
-    || { echo "chr$c FAILED: see tractor_out/chr$c.log"; exit 255; }' _ < extract_jobs.txt
-BLOCK_B
+bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh
 ```
+Log: `$W/blockB.log`, appended at every run.
 - **What one job does:**
   - It subsets its chromosome's VCF to `split/all.ids` (in that order, matching the MSP).
   - It splits multiallelic records, keeps the SNPs listed in `$LIST` (no MAF filter: `-q 0`), and sets IDs to `CHROM:POS:REF:ALT`.
   - It runs `extract_tracts.py --num-ancs 2`. That gives `tractor_out/chr<N>/r001.anc{0,1}.{hapcount,dosage}.txt.gz` and the filtered VCF `tractor_out/chr<N>/vcf/r001.vcf.gz`.
 - **The per-chromosome line** says how many listed IDs were found. At AoU these counts stay on the workbench.
 - **Subsetting first matters:** `extract_tracts.py` slows down faster than linearly with sample count.
-- **If a chromosome fails:** read its log, then move its `tractor_out/chr<N>` folder aside by hand, because the script won't overwrite it. Rerun only that chromosome with `CHROMS="<N>"` set in front of the block.
+- **If a chromosome fails:** read its log, then move its `tractor_out/chr<N>` folder aside by hand, because the script won't overwrite it. Rerun only that chromosome by naming it after the settings file: `bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh <N>`.
 - **Pilot:** see section 8.
 
 ## 6. The shared SNP list (both parties, after Block B)
 
 **Block C: the candidate SNPs this party's Tractor files cover.** Every party runs it.
 ```
-bash <<'BLOCK_C' 2>&1 | tee $W/blockC.log
-set -euo pipefail
-export LC_ALL=C
-cd $W/prep
-for c in $CHROMS; do
-  f=tractor_out/chr$c/r001.anc0.hapcount.txt.gz
-  [ -f $f ] || { echo "chr$c: no Tractor output"; exit 1; }
-  zcat $f | tail -n +2 | cut -f3
-done | sort > covered.$PARTY.txt
-echo "not in the candidate list (must be 0): $(sort $LIST | comm -13 - covered.$PARTY.txt | wc -l)"
-wc -l covered.$PARTY.txt; md5sum covered.$PARTY.txt
-BLOCK_C
+bash ~/sfgwas/scripts/tractor_sfkit/blockC.sh ~/tractor_real/settings.sh
 ```
+It writes `covered.$PARTY.txt` in `$W/prep`, and its count and md5 to `$W/blockC.log`.
 The list is taken from the Tractor files, not the VCF, because `extract_tracts.py` leaves out sites that no MSP window covers. At AoU its count stays on the workbench.
 
 **MVP** sends `covered.<party>.txt`, which holds only variant IDs, and its md5 to AoU.
 
-**AoU** copies it into `$W/prep` (`chmod u+w $W/prep` if needed), checks the md5, and intersects:
+**AoU** copies it into `$W/prep` (`chmod u+w $W/prep` if needed), and intersects. The script prints the received file's md5 first, to compare with MVP's:
 ```
-cd $W/prep && md5sum covered.mvp.txt                   # EDIT: MVP's file name
-LC_ALL=C comm -12 <(LC_ALL=C sort covered.mvp.txt) covered.$PARTY.txt > shared_snps.txt
-wc -l shared_snps.txt; md5sum shared_snps.txt
+bash ~/sfgwas/scripts/tractor_sfkit/intersect.sh ~/tractor_real/settings.sh covered.mvp.txt      # EDIT: MVP's file name, in $W/prep
 ```
 AoU sends `shared_snps.txt` and its md5 back to MVP. MVP copies it into `$W/prep` and checks the md5.
 
@@ -290,40 +241,14 @@ Choose every constant from public information only (section 1.5): the trait's un
 
 `shared_snps.txt` and `scales.tsv` must be in `$W/prep` first; at AoU, the intersection wrote `shared_snps.txt` there. Copy the rest in by hand: run `chmod u+w $W/prep` if needed, and never write them into the read-only input folder. Then:
 ```
-bash <<'BLOCK_D' 2>&1 | tee $W/blockD.log
-set -euo pipefail
-cd $W/prep
-md5sum $LIST shared_snps.txt scales.tsv
-# step 7: per chromosome, a VCF of exactly the shared SNPs in position/REF/ALT order, then the PGEN from it
-mkdir -p shared_vcf data/geno
-printf '%s\n' $CHROMS | xargs -P $JOBS -I{} bash -c '
-  python3 -I $REPO/scripts/tractor_prep.py shared-vcf --vcf tractor_out/chr{}/vcf/r001.vcf.gz \
-    --tractor-prefix tractor_out/chr{}/r001 --shared shared_snps.txt --out shared_vcf/chr{}.vcf.gz \
-    > shared_vcf/chr{}.log 2>&1 || { echo "chr{}: shared-vcf FAILED (see shared_vcf/chr{}.log)"; exit 255; }
-  plink2 --threads 1 --memory 4000 --vcf shared_vcf/chr{}.vcf.gz --make-pgen --out data/geno/ch{} > /dev/null \
-    || { echo "chr{}: plink2 FAILED (see data/geno/ch{}.log)"; exit 255; }'
-for c in $CHROMS; do cmp -s data/geno/ch$c.psam data/geno/ch1.psam || { echo "chr$c: samples differ from chr1"; exit 1; }; done
-cmp <(sort shared_snps.txt) <(grep -hv '^#' data/geno/ch*.pvar | cut -f3 | sort) \
-  || { echo "the PGENs don't hold exactly the shared SNPs"; exit 1; }
-echo "the PGENs hold the $(wc -l < shared_snps.txt) shared SNPs"
-# step 8: sample_keep.txt (= the PGEN samples), pheno.txt / cov.txt in that order, scaled
-awk 'NR > 1 {print $1}' data/geno/ch1.psam > data/sample_keep.txt
-cmp data/sample_keep.txt split/all.ids || { echo "sample_keep.txt differs from split/all.ids"; exit 1; }
-python3 -I $REPO/scripts/tractor_prep.py scale --table pheno_cov.tsv --scales scales.tsv \
-  --samples data/sample_keep.txt --pheno-out data/pheno.txt --cov-out data/cov.txt
-# step 9: SNP info files, and genotype counts (read only by QC, which this study skips; both scripts loop over chromosomes 1-22)
-python3 $REPO/scripts/createSnpInfoFiles.py data/geno/ch%d data | tail -1
-python3 $REPO/scripts/computeGenoCounts.py data/geno/ch%d data/sample_keep.txt data > data/computeGenoCounts.log 2>&1
-ls -l data/all.gcount.transpose.bin
-# step 10: Tractor streams in sfkit's layout, data/tractor/anc{0.hapcount,0.dosage,1.dosage}.<block>.bin
-python3 -I $CONVERTER --tractor-prefix tractor_out/chr%d/r001 --geno-prefix data/geno/ch%d \
-  --data-path data --anc1-hapcount | tail -4
-# step 11: numbers for the study form, and fingerprints to compare with the other parties
-echo "NUM_INDS=$(wc -l < data/sample_keep.txt)  num_snps=$(wc -l < data/snp_ids.txt)" \
-     " num_covs=$(awk '{print NF; exit}' data/cov.txt)  phenotypes=$(awk '{print NF; exit}' data/pheno.txt)"
-md5sum shared_snps.txt scales.tsv data/snp_ids.txt data/chrom_sizes.txt
-BLOCK_D
+bash ~/sfgwas/scripts/tractor_sfkit/blockD.sh ~/tractor_real/settings.sh
 ```
+Log: `$W/blockD.log`. Its steps, as commented in the script:
+- **Step 7:** per chromosome, the VCF of exactly the shared SNPs (`shared_vcf/`), sorted by position, REF and ALT, then the PGEN from it (`data/geno/`). It checks that the PGENs hold exactly `shared_snps.txt`.
+- **Step 8:** `data/sample_keep.txt`, then `data/pheno.txt` and `data/cov.txt` in that order, scaled by `scales.tsv`, with the range check.
+- **Step 9:** the SNP info files and genotype counts.
+- **Step 10:** the Tractor streams, `data/tractor/`.
+- **Step 11:** the numbers for the study form, and the fingerprints.
 Before registering:
 - **Range check:** the check runs on this party's data only, and its numbers stay on this machine. Every line should say OK. If one says CHECK, its hint says which rule failed. A covariate constant in this party is fine if it varies in another party's data. Otherwise, the public constants don't suit this cohort. Agree on new public constants with the other parties, update everyone's `scales.tsv`, and rerun block D. Asking for new constants tells the others that something was out of range here, so settle the constants carefully before anyone runs the check. That is safe in place when only `scales.tsv` changed. If `shared_snps.txt` changed, move `data/` and `shared_vcf/` aside first: `shared-vcf` won't overwrite its outputs, and `computeGenoCounts.py` silently reuses existing `data/chr*.gcount` files.
 - **Fingerprints:** compare the four `md5sum` lines of step 11 with every other party's. All four must be identical; they contain only the shared list and constants. `snp_ids.txt` also fixes the SNP order. Split multiallelic records put several SNPs at one position, in each VCF's own ALT order, and `shared-vcf` sorts them by position, REF and ALT so that SNP j is the same SNP at every party.
@@ -358,11 +283,10 @@ Statistics are NaN where `valid` is false, which happens when a SNP fails the co
 ## 8. Pilot first (recommended)
 
 The real run is far larger than anything tested. A pilot exercises the same machinery on a slice of every chromosome: sfkit, two independent parties, 22 chromosome blocks, QC and the list exchange. Secure PCA too, if planned.
-1. Use a separate folder (`W=~/tractor_pilot`). In section 4, also set `export PILOT=1 LIST=$W/prep/pilot_ids.txt`.
-2. Run Block A. Then make the pilot slice from the candidate list and compare its md5 with the other party's:
+1. Use a separate settings file, `~/tractor_pilot/settings.sh`, with `W=~/tractor_pilot` and the template's last line uncommented: `export PILOT=1 LIST=$W/prep/pilot_ids.txt`. Run every script below with it in place of `~/tractor_real/settings.sh`.
+2. Run Block A. Then make the pilot slice from the candidate list and compare its md5 with the other party's. `pilot.sh` stops if the settings lack the pilot line:
    ```
-   cd $W/prep && python3 -I $REPO/scripts/tractor_prep.py pilot --list cv_list.txt --per-chrom 2000 \
-     --out pilot_ids.txt --ranges-out pilot_ranges.tsv && md5sum pilot_ids.txt
+   bash ~/sfgwas/scripts/tractor_sfkit/pilot.sh ~/tractor_pilot/settings.sh
    ```
    It takes the middle 2,000 SNPs (by position) of each chromosome's list, 44,000 in all. It also writes each chromosome's range, which Block B passes to the extraction as `-b`/`-e`. The candidate list is identical at every party, so the slice is too.
 3. Run Block B, then sections 6 and 7 as written. `shared_snps.txt` then holds the pilot SNPs that both parties cover.

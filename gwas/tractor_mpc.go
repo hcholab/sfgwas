@@ -232,20 +232,6 @@ func tractorShares(rtype mpc_core.RElem, pid int, vals []float64, n, fracBits in
 	return out
 }
 
-// compactRVec keeps the entries of v at the positions where filt is true.
-func compactRVec(v mpc_core.RVec, filt []bool, n int) mpc_core.RVec {
-	out := make(mpc_core.RVec, 0, n)
-	for i, keep := range filt {
-		if keep {
-			out = append(out, v[i])
-		}
-	}
-	if len(out) != n {
-		log.Fatalf("Tractor: compaction kept %d entries, expected %d", len(out), n)
-	}
-	return out
-}
-
 // concatRVec concatenates vectors; splitRVec undoes it for equal-length pieces.
 func concatRVec(vs ...mpc_core.RVec) mpc_core.RVec {
 	n := 0
@@ -319,6 +305,137 @@ func rvSub(a, b mpc_core.RVec) mpc_core.RVec {
 	return out
 }
 
+// TractorDefaultChunkSNPs is the default of tractor_chunk_snps: 8 ciphertexts at the
+// 8192 slots of PN14QP438.
+const TractorDefaultChunkSNPs = 1 << 16
+
+// TractorChunkSNPs is the number of SNPs per chunk in GetTractorStatsPlainMult: the
+// configured tractor_chunk_snps (TractorDefaultChunkSNPs if it is <= 0), rounded up to
+// whole ciphertexts, so that only the last chunk has padding slots. It depends only on
+// public settings; the hub checks that every party has the same value.
+func TractorChunkSNPs(configured, slots int) int {
+	if configured <= 0 {
+		configured = TractorDefaultChunkSNPs
+	}
+	return ((configured-1)/slots + 1) * slots
+}
+
+// newTractorLocalBlock allocates the local sums of n SNPs.
+func newTractorLocalBlock(n, ncov, npheno, nrows int) *tractorLocalBlock {
+	b := &tractorLocalBlock{nsnp: n, nrows: nrows}
+	for x := 0; x < tractorNumStreams; x++ {
+		b.ZtX[x] = make([][]float64, ncov)
+		for c := range b.ZtX[x] {
+			b.ZtX[x][c] = make([]float64, n)
+		}
+		b.YtX[x] = make([][]float64, npheno)
+		for k := range b.YtX[x] {
+			b.YtX[x][k] = make([]float64, n)
+		}
+		b.sum[x] = make([]float64, n)
+	}
+	for p := range b.gram {
+		b.gram[p] = make([]float64, n)
+	}
+	return b
+}
+
+// copyCols copies SNPs [from, from+w) of src to SNPs [to, to+w) of b.
+func (b *tractorLocalBlock) copyCols(to int, src *tractorLocalBlock, from, w int) {
+	for x := 0; x < tractorNumStreams; x++ {
+		for c := range b.ZtX[x] {
+			copy(b.ZtX[x][c][to:to+w], src.ZtX[x][c][from:from+w])
+		}
+		for k := range b.YtX[x] {
+			copy(b.YtX[x][k][to:to+w], src.YtX[x][k][from:from+w])
+		}
+		copy(b.sum[x][to:to+w], src.sum[x][from:from+w])
+	}
+	for p := range b.gram {
+		copy(b.gram[p][to:to+w], src.gram[p][from:from+w])
+	}
+}
+
+// tractorSNPQueue buffers the local sums of consecutive blocks, so that chunks run over
+// the concatenated SNP order whatever the block boundaries.
+type tractorSNPQueue struct {
+	blocks []*tractorLocalBlock
+	off    int // SNPs of blocks[0] already taken
+	n      int // SNPs buffered
+}
+
+func (q *tractorSNPQueue) push(b *tractorLocalBlock) {
+	if b.nsnp > 0 {
+		q.blocks = append(q.blocks, b)
+		q.n += b.nsnp
+	}
+}
+
+// pop removes the first n buffered SNPs and returns a copy of their sums. A block is
+// released once all its SNPs are taken.
+func (q *tractorSNPQueue) pop(n int) *tractorLocalBlock {
+	if n <= 0 || n > q.n {
+		log.Fatalf("Tractor: cannot take %d SNPs from %d buffered", n, q.n)
+	}
+	first := q.blocks[0]
+	out := newTractorLocalBlock(n, len(first.ZtX[0]), len(first.YtX[0]), first.nrows)
+	for filled := 0; filled < n; {
+		b := q.blocks[0]
+		w := Min(n-filled, b.nsnp-q.off)
+		out.copyCols(filled, b, q.off, w)
+		filled += w
+		q.off += w
+		if q.off == b.nsnp {
+			q.blocks[0] = nil
+			q.blocks = q.blocks[1:]
+			q.off = 0
+		}
+	}
+	q.n -= n
+	return out
+}
+
+// tractorPlanBlocks lists, in order, the blocks the protocol reads (under test, with at
+// least one SNP after QC) and the global index of every output SNP. sizes are the block
+// sizes before QC; kept(b) gives block b's SNP count after QC and its column filter (nil:
+// every SNP kept).
+func tractorPlanBlocks(sizes []int, inTest func(int) bool, kept func(int) (int, []bool)) (blocks, snpIndex []int) {
+	shift := 0
+	for b, size := range sizes {
+		blockShift := shift
+		shift += size
+		if !inTest(b) {
+			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", len(sizes), "skipped")
+			continue
+		}
+		n, cols := kept(b)
+		if n == 0 {
+			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", len(sizes), "has no SNPs after QC")
+			continue
+		}
+		before := len(snpIndex)
+		for j := 0; j < size; j++ {
+			if cols == nil || cols[j] {
+				snpIndex = append(snpIndex, blockShift+j)
+			}
+		}
+		if len(snpIndex)-before != n {
+			log.Fatalf("Tractor: block %d has %d SNPs after QC but its filter keeps %d", b+1, n, len(snpIndex)-before)
+		}
+		blocks = append(blocks, b)
+	}
+	return blocks, snpIndex
+}
+
+// tractorNaNs returns n NaNs (the value of a quantity that is not revealed).
+func tractorNaNs(n int) []float64 {
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = math.NaN()
+	}
+	return out
+}
+
 // GetTractorStatsPlainMult computes the Tractor association statistics over the
 // encrypted/secret-shared protocol and returns what it reveals (see TractorRevealed in
 // tractor.go for the quantities and why they are equivalent to {det, inv_ii, beta,
@@ -330,28 +447,40 @@ func rvSub(a, b mpc_core.RVec) mpc_core.RVec {
 //     domain, shared with the single-variant test (computeCovOrthoFactor); YtQ = S_Z·ZᵀY/√n
 //     stays secret-shared and is also converted to CKKS. Z is assumed to have full column
 //     rank (degrees of freedom n - ncov - 3); CholeskyInvSqrt does not detect a rank-
-//     deficient Z.
-//  2. Per block, one fused local pass over the three ancestry streams gives every local
-//     sum (tractorFusedPass). Only the covariate projections need CKKS: B_x = QᵀX via
-//     applyCTAdditive (one call for all three streams), then Σ_c B_x⊙B_y and YtQ·B_x
-//     (tractorProjectionTerms). These are converted to secret shares in one batched
-//     CMatToSS after the last block and compacted to the kept SNPs (each block is padded
-//     to whole ciphertexts).
-//  3. The raw local sums (Σ x·y, Yᵀx, yᵀy) are already additive shares of the global sums
+//     deficient Z. sy = yᵀy - ‖YtQ‖² does not depend on the SNP and is computed once
+//     (one Beaver round).
+//  2. Each block's local sums come from one fused pass over its three ancestry streams
+//     (tractorFusedPass), all before the chunks start (the comment at that loop says why)
+//     and buffered in order (tractorSNPQueue, ~0.55 KB per SNP, released as chunks
+//     consume them). The SNPs are then processed in chunks of K = TractorChunkSNPs
+//     (tractor_chunk_snps, whole ciphertexts) over their concatenated order across
+//     blocks, so only the last chunk is partial, and the CKKS and secret-shared state no
+//     longer grows with the number of SNPs: beyond the local sums, only the revealed
+//     plaintext results are kept for every SNP. Steps 3-6 run once per chunk
+//     (tractorChunker.solve); all three parties run the same number of chunks and meet at
+//     an AssertSync after each.
+//  3. Only the covariate projections need CKKS: B_x = QᵀX via applyCTAdditive (one call
+//     for all three streams), then Σ_c B_x⊙B_y and YtQ·B_x (tractorProjectionTerms).
+//     These are converted to secret shares in one CMatToSS per chunk, which drops the
+//     padding slots of the chunk's last ciphertext.
+//  4. The raw local sums (Σ x·y, Yᵀx, yᵀy) are already additive shares of the global sums
 //     and enter the secret-shared domain directly, so "raw - projection" is a
 //     secret-shared subtraction: no CKKS addition ever mixes a fresh ciphertext with a
 //     rescaled one (Lattigo misreads such scale mismatches; see crypto.SameScaleTol).
-//  4. S and b are divided by 2^k, k = ceil(log2 n), with one truncation, then the solve
-//     runs in three Beaver rounds (cofactors and ‖YtQ‖²; det' and adj(S')·b'; T'), each a
-//     single partition/reconstruct/truncate over concatenated vectors. No secret-shared
+//  5. S and b are divided by 2^k, k = ceil(log2 n), with one truncation, then the solve
+//     runs in three Beaver rounds (cofactors; det' and adj(S')·b'; T'), each a single
+//     partition/reconstruct/truncate over concatenated vectors. No secret-shared
 //     division: Divide's input must stay below 2^(dataBits-fracBits), which det ~ n³ does
 //     not, and its output 1/det falls below the fixed-point resolution.
-//  5. det' is revealed, the dosage sums are aggregated and decrypted in CKKS, the
+//  6. det' is revealed, the dosage sums are aggregated and decrypted in CKKS, the
 //     det/count prefilter is evaluated in plaintext, and the remaining quantities are
-//     revealed only for the SNPs that pass it.
+//     revealed only for the SNPs that pass it. Only the data parties take part. That
+//     reveal has the chunk's full length, with zero shares for the failing SNPs, so its
+//     size and duration do not tell party 0 how many SNPs of a chunk pass.
 //
-// Party 0 takes part in every secret-shared step with zero shares and learns only the
-// counts the hub sends it (numCtx, nsnps).
+// Party 0 takes part in every secret-shared step with zero shares and learns only what
+// the hub sends it: the number of SNPs and the chunk size (a public setting), from which
+// it derives the chunk lengths. It learns no per-block SNP counts.
 func (ast *AssocTestPlainMult) GetTractorStatsPlainMult() (*TractorRevealed, []int) {
 	numThreads := ast.general.config.LocalNumThreads
 	config := ast.general.config
@@ -442,110 +571,73 @@ func (ast *AssocTestPlainMult) GetTractorStatsPlainMult() (*TractorRevealed, []i
 	}
 	YtQ := mpcObj.SSToCMatBoosted(cryptoParams, YtQss, tractorCtBoostBits) // dummy on party 0
 
-	/* 2-3. Per-block local sums and CKKS projection terms (data parties only) */
-
-	nproj := len(tractorPairs) + tractorNumStreams*npheno
-	var projAll crypto.CipherMatrix
-	var outFilter []bool
-	var snpIndex []int
-	var numCtx, nsnps int
-
-	rawGram := [6][]float64{}
-	rawYtX := make([][]float64, tractorNumStreams*npheno) // row x·npheno + k
-	rawSum := [tractorNumStreams][]float64{}
 	YtY := make([]float64, npheno)
-
 	if pid > 0 {
-		matIn := mat.NewDense(ncov+npheno, nrowsAll[pid], nil)
-		matIn.Stack(Zt, Yt)
-
 		for k := 0; k < npheno; k++ {
 			for _, v := range Yt.RawRowView(k) {
 				YtY[k] += v * v
 			}
 		}
-
-		var projBlocks []crypto.CipherMatrix
-		shift := 0
-		for b := 0; b < numBlocks; b++ {
-			blockShift := shift
-			shift += ast.general.genoBlockSizes[b]
-
-			if !ast.general.IsBlockForAssocTest(b) {
-				log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", numBlocks, "skipped")
-				continue
-			}
-			streams := [tractorNumStreams]*GenoFileStream{
-				ast.general.genoBlocksA[b], ast.general.genoBlocksAMR[b], ast.general.genoBlocksEUR[b]}
-			nsnpBlock := int(streams[0].NumColsToKeep())
-			if nsnpBlock == 0 {
-				log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", numBlocks, "has no SNPs after QC")
-				continue
-			}
-
-			loc := tractorFusedPass(matIn, ncov, streams, 0)
-			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", numBlocks, "local sums computed,", nsnpBlock, "SNPs")
-
-			// B_x = QᵀX_x for the three streams in one applyCTAdditive call: each stream's
-			// ZᵀX/√n rows are padded to whole ciphertexts and laid side by side.
-			numCtxB := (nsnpBlock + slots - 1) / slots
-			padded := make([][]float64, ncov)
-			for c := 0; c < ncov; c++ {
-				padded[c] = make([]float64, tractorNumStreams*numCtxB*slots)
-				for x := 0; x < tractorNumStreams; x++ {
-					dst := padded[c][x*numCtxB*slots:]
-					for j, v := range loc.ZtX[x][c] {
-						dst[j] = v * nInvSqrt
-					}
-				}
-			}
-			B := covOrtho.applyCTAdditive(padded)
-			projBlocks = append(projBlocks, tractorProjectionTerms(cryptoParams, B, YtQ, numCtxB, numThreads))
-			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", numBlocks, "projection terms computed")
-
-			for t := 0; t < numCtxB*slots; t++ {
-				outFilter = append(outFilter, t < nsnpBlock)
-			}
-			numCtx += numCtxB
-			nsnps += nsnpBlock
-
-			cols := streams[0].ColFilt()
-			for j := 0; j < ast.general.genoBlockSizes[b]; j++ {
-				if cols == nil || cols[j] {
-					snpIndex = append(snpIndex, blockShift+j)
-				}
-			}
-
-			for p := range rawGram {
-				rawGram[p] = append(rawGram[p], loc.gram[p]...)
-			}
-			for x := 0; x < tractorNumStreams; x++ {
-				rawSum[x] = append(rawSum[x], loc.sum[x]...)
-				for k := 0; k < npheno; k++ {
-					rawYtX[x*npheno+k] = append(rawYtX[x*npheno+k], loc.YtX[x][k]...)
-				}
-			}
-		}
-
-		if len(snpIndex) != nsnps {
-			log.Fatalf("Tractor: %d SNP indices for %d output SNPs", len(snpIndex), nsnps)
-		}
-		if nsnps > 0 {
-			projAll = crypto.ConcatCipherMatrix(projBlocks)
-			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: projection terms at level", projAll[0][0].Level(),
-				"(Gram) /", projAll[nproj-1][0].Level(), "(YtQ·B)")
-		}
-
-		if pid == hub {
-			mpcObj.Network.SendInt(numCtx, 0)
-			mpcObj.Network.SendInt(nsnps, 0)
-		}
-	} else {
-		numCtx = mpcObj.Network.ReceiveInt(hub)
-		nsnps = mpcObj.Network.ReceiveInt(hub)
 	}
 
-	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor:", nsnps, "SNPs in", numCtx, "ciphertexts per row")
+	/* 2. SNPs to test and chunk layout */
+
+	chunkSNPs := TractorChunkSNPs(config.TractorChunkSNPs, slots)
+	var snpIndex []int
+	var queue tractorSNPQueue
+	nsnps := 0
+	if pid > 0 {
+		var blocks []int
+		blocks, snpIndex = tractorPlanBlocks(ast.general.genoBlockSizes[:numBlocks], ast.general.IsBlockForAssocTest,
+			func(b int) (int, []bool) {
+				return int(ast.general.genoBlocksA[b].NumColsToKeep()), ast.general.genoBlocksA[b].ColFilt()
+			})
+		nsnps = len(snpIndex)
+
+		// Every block's local pass runs here, before the hub sends party 0 the SNP count,
+		// as before chunking: party 0 waits through all of them and sees only their total
+		// time. Run lazily inside the chunk loop, they would hold less in memory (~0.55 KB
+		// per SNP here, released chunk by chunk), but each would stall the chunk that needs
+		// it, and party 0, which meets the data parties at every chunk, could time those
+		// stalls and locate the block boundaries, i.e. learn per-block SNP counts.
+		matIn := mat.NewDense(ncov+npheno, nrowsAll[pid], nil)
+		matIn.Stack(Zt, Yt)
+		for _, b := range blocks {
+			streams := [tractorNumStreams]*GenoFileStream{
+				ast.general.genoBlocksA[b], ast.general.genoBlocksAMR[b], ast.general.genoBlocksEUR[b]}
+			queue.push(tractorFusedPass(matIn, ncov, streams, 0))
+			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: block", b+1, "/", numBlocks, "local sums computed,",
+				streams[0].NumColsToKeep(), "SNPs")
+		}
+		if queue.n != nsnps {
+			log.Fatalf("Tractor: local sums for %d SNPs, expected %d", queue.n, nsnps)
+		}
+	}
+	// The hub's totals are the only layout information party 0 gets; the other data party
+	// checks them against its own.
+	if pid == hub {
+		for p := 0; p < mpcObj.GetNParty(); p++ {
+			if p != hub {
+				mpcObj.Network.SendInt(nsnps, p)
+				mpcObj.Network.SendInt(chunkSNPs, p)
+			}
+		}
+	} else {
+		hubSNPs := mpcObj.Network.ReceiveInt(hub)
+		hubChunk := mpcObj.Network.ReceiveInt(hub)
+		if hubChunk != chunkSNPs {
+			log.Fatalf("Tractor: chunk size %d here but %d at the hub (party %d): tractor_chunk_snps and ckks_params "+
+				"must be the same at every party", chunkSNPs, hubChunk, hub)
+		}
+		if pid > 0 && hubSNPs != nsnps {
+			log.Fatalf("Tractor: %d SNPs to test here but %d at the hub (party %d): the parties' SNP lists, "+
+				"QC filters or blocks_for_assoc_test differ", nsnps, hubSNPs, hub)
+		}
+		nsnps = hubSNPs
+	}
+	nchunks := (nsnps + chunkSNPs - 1) / chunkSNPs
+
+	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor:", nsnps, "SNPs in", nchunks, "chunks of up to", chunkSNPs)
 	mpcObj.AssertSync()
 
 	if nsnps == 0 {
@@ -554,51 +646,167 @@ func (ast *AssocTestPlainMult) GetTractorStatsPlainMult() (*TractorRevealed, []i
 			NumA: make([][]float64, npheno), NumAMR: make([][]float64, npheno), NumEUR: make([][]float64, npheno)}, nil
 	}
 
-	/* Projection terms to secret shares (one batched conversion), compacted */
-
-	projSS := mpcObj.CMatToSS(cryptoParams, rtype, projAll, -1, nproj, numCtx, numCtx*slots) // zeros on party 0
-	proj := make([]mpc_core.RVec, nproj)
-	for r := range proj {
-		if pid > 0 {
-			proj[r] = compactRVec(projSS[r], outFilter, nsnps)
-		} else {
-			proj[r] = mpc_core.InitRVec(rtype.Zero(), nsnps)
+	// sy = yᵀy - ‖YtQ‖², in raw units (it enters T' through the final 2^-k truncation)
+	yq := beaverPartition(mpcObj, concatRVec(YtQss...))[0]
+	yqSq := yq.mul(mpcObj, yq)
+	yqNorm := mpc_core.InitRVec(rtype.Zero(), npheno)
+	for k := 0; k < npheno; k++ {
+		for c := 0; c < ncov; c++ {
+			yqNorm[k] = yqNorm[k].Add(yqSq[k*ncov+c])
 		}
 	}
-	projSS = nil
+	sy := rvSub(tractorShares(rtype, pid, YtY, npheno, fracBits),
+		mpcObj.TruncVec(mpcObj.BeaverReconstructVec(yqNorm), dataBits, fracBits))
 
-	// Debug only: reveal the aggregate projection terms (rows as in tractorProjectionTerms)
-	// to cache/tractor_projection_debug.txt, for comparison against a plaintext oracle.
+	/* 3-6. Chunks */
+
+	nproj := len(tractorPairs) + tractorNumStreams*npheno
+	res := &TractorRevealed{NTot: nrowsTotal, DF: df, NormExp: normExp}
+	var dbg [][]float64 // Debug: the revealed projection terms, rows as in tractorProjectionTerms
+	if pid > 0 {
+		res.Det = make([]float64, nsnps)
+		res.SumA, res.SumAMR, res.SumEUR = make([]float64, nsnps), make([]float64, nsnps), make([]float64, nsnps)
+		res.Revealed = make([]bool, nsnps)
+		res.C11, res.C22, res.C33 = tractorNaNs(nsnps), tractorNaNs(nsnps), tractorNaNs(nsnps)
+		res.NumA, res.NumAMR, res.NumEUR = make([][]float64, npheno), make([][]float64, npheno), make([][]float64, npheno)
+		res.T = make([][]float64, npheno)
+		for k := 0; k < npheno; k++ {
+			res.NumA[k], res.NumAMR[k], res.NumEUR[k], res.T[k] = tractorNaNs(nsnps), tractorNaNs(nsnps), tractorNaNs(nsnps), tractorNaNs(nsnps)
+		}
+		if config.Debug {
+			dbg = make([][]float64, nproj)
+			for r := range dbg {
+				dbg[r] = make([]float64, nsnps)
+			}
+		}
+	}
+
+	chunker := &tractorChunker{ast: ast, cryptoParams: cryptoParams, mpcObj: mpcObj, covOrtho: covOrtho, YtQ: YtQ, sy: sy,
+		ncov: ncov, npheno: npheno, nInvSqrt: nInvSqrt, nrowsTotal: nrowsTotal, normExp: normExp, numThreads: numThreads}
+	npass := 0
+	for c := 0; c < nchunks; c++ {
+		lo := c * chunkSNPs
+		n := Min(chunkSNPs, nsnps-lo)
+		var loc *tractorLocalBlock
+		if pid > 0 {
+			loc = queue.pop(n)
+		}
+		npass += chunker.solve(c, lo, n, loc, res, dbg)
+		log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: chunk", c+1, "/", nchunks, "done (SNPs", lo+1, "-", lo+n, ")")
+		mpcObj.AssertSync()
+	}
+	if queue.n != 0 {
+		log.Fatalf("Tractor: %d SNPs left over after the last chunk", queue.n)
+	}
+
+	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: secret-shared solve done")
+
+	if pid == 0 {
+		return res, nil
+	}
 	if config.Debug {
-		dbg := make([][]float64, nproj)
+		SaveFloatMatrixToFileRowMajor(ast.general.CachePath("tractor_projection_debug.txt"), dbg)
+		log.LLvl1(fmt.Sprintf("Tractor debug: det'[:3]=%v", res.Det[:Min(3, nsnps)]))
+	}
+	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor:", npass, "/", nsnps, "SNPs pass the det/count filter")
+
+	return res, snpIndex
+}
+
+// tractorChunker holds what every chunk of GetTractorStatsPlainMult shares.
+type tractorChunker struct {
+	ast          *AssocTestPlainMult
+	cryptoParams *crypto.CryptoParams
+	mpcObj       *mpc.MPC
+	covOrtho     covOrthoFactor
+	YtQ          crypto.CipherMatrix // dummy on party 0
+	sy           mpc_core.RVec       // shares of sy = yᵀy - ‖YtQ‖², per phenotype
+	ncov, npheno int
+	nInvSqrt     float64
+	nrowsTotal   int
+	normExp      int
+	numThreads   int
+}
+
+// solve runs steps 3-6 of GetTractorStatsPlainMult on chunk c, the output SNPs
+// [lo, lo+n), whose local sums are in loc (nil on party 0). It writes what it reveals into
+// res and, with Debug, the revealed projection terms into dbg, at positions lo.. (data
+// parties). Every party calls it once per chunk, in order. It returns the number of the
+// chunk's SNPs that pass the det/count prefilter (0 on party 0).
+func (t *tractorChunker) solve(c, lo, n int, loc *tractorLocalBlock, res *TractorRevealed, dbg [][]float64) int {
+	mpcObj, cryptoParams := t.mpcObj, t.cryptoParams
+	config := t.ast.general.config
+	pid := mpcObj.GetPid()
+	rtype := mpcObj.GetRType()
+	fracBits, dataBits := mpcObj.GetFracBits(), mpcObj.GetDataBits()
+	slots := cryptoParams.GetSlots()
+	ncov, npheno := t.ncov, t.npheno
+	nproj := len(tractorPairs) + tractorNumStreams*npheno
+	numCtx := (n + slots - 1) / slots
+
+	/* 3. CKKS projection terms (data parties), then secret shares */
+
+	var projCt crypto.CipherMatrix
+	if pid > 0 {
+		// B_x = QᵀX_x for the three streams in one applyCTAdditive call: each stream's
+		// ZᵀX/√n rows are padded to whole ciphertexts and laid side by side.
+		padded := make([][]float64, ncov)
+		for cv := 0; cv < ncov; cv++ {
+			padded[cv] = make([]float64, tractorNumStreams*numCtx*slots)
+			for x := 0; x < tractorNumStreams; x++ {
+				dst := padded[cv][x*numCtx*slots:]
+				for j, v := range loc.ZtX[x][cv] {
+					dst[j] = v * t.nInvSqrt
+				}
+			}
+		}
+		B := t.covOrtho.applyCTAdditive(padded)
+		projCt = tractorProjectionTerms(cryptoParams, B, t.YtQ, numCtx, t.numThreads)
+		if c == 0 {
+			log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: projection terms at level", projCt[0][0].Level(),
+				"(Gram) /", projCt[nproj-1][0].Level(), "(YtQ·B)")
+		}
+	}
+	proj := mpcObj.CMatToSS(cryptoParams, rtype, projCt, -1, nproj, numCtx, n) // zeros on party 0
+
+	// Debug only: reveal the aggregate projection terms (rows as in tractorProjectionTerms),
+	// saved to cache/tractor_projection_debug.txt for comparison against a plaintext oracle.
+	if config.Debug {
 		for r := range proj {
-			dbg[r] = mpcObj.RevealSymVec(proj[r]).ToFloat(fracBits)
-		}
-		if pid > 0 {
-			SaveFloatMatrixToFileRowMajor(ast.general.CachePath("tractor_projection_debug.txt"), dbg)
+			v := mpcObj.RevealSymVec(proj[r]).ToFloat(fracBits)
+			if pid > 0 {
+				copy(dbg[r][lo:lo+n], v)
+			}
 		}
 	}
 
-	/* 4. Residualize (raw - projection), normalize by 2^-k */
+	/* 4-5. Residualize (raw - projection), normalize by 2^-k */
 
+	// rawRow(i) is this party's local raw sum matching projection row i.
+	rawRow := func(i int) []float64 {
+		switch {
+		case loc == nil:
+			return nil
+		case i < len(tractorPairs):
+			return loc.gram[i]
+		default:
+			i -= len(tractorPairs)
+			return loc.YtX[i/npheno][i%npheno]
+		}
+	}
 	resid := make([]mpc_core.RVec, nproj)
-	for p := range tractorPairs {
-		resid[p] = rvSub(tractorShares(rtype, pid, rawGram[p], nsnps, fracBits), proj[p])
+	for i := range resid {
+		resid[i] = rvSub(tractorShares(rtype, pid, rawRow(i), n, fracBits), proj[i])
 	}
-	for i := 0; i < tractorNumStreams*npheno; i++ {
-		resid[len(tractorPairs)+i] = rvSub(tractorShares(rtype, pid, rawYtX[i], nsnps, fracBits), proj[len(tractorPairs)+i])
-	}
-	norm := splitRVec(mpcObj.TruncVec(concatRVec(resid...), dataBits, normExp), nproj, nsnps)
+	norm := splitRVec(mpcObj.TruncVec(concatRVec(resid...), dataBits, t.normExp), nproj, n)
 	sN := norm[:len(tractorPairs)] // s'11, s'22, s'33, s'12, s'13, s'23
 	bN := norm[len(tractorPairs):] // b'_x,k at x·npheno + k
 
-	/* Round 1: cofactors of S' and ‖YtQ_k‖² */
+	/* Round 1: cofactors of S' */
 
-	YtQflat := concatRVec(YtQss...)
-	l1 := beaverPartition(mpcObj, append(append(append([]mpc_core.RVec{}, sN...), bN...), YtQflat)...)
+	l1 := beaverPartition(mpcObj, append(append([]mpc_core.RVec{}, sN...), bN...)...)
 	s11, s22, s33, s12, s13, s23 := l1[0], l1[1], l1[2], l1[3], l1[4], l1[5]
-	bP := l1[len(tractorPairs) : len(tractorPairs)+len(bN)]
-	yq := l1[len(l1)-1]
+	bP := l1[len(tractorPairs):]
 
 	cof := []mpc_core.RVec{
 		rvSub(s22.mul(mpcObj, s33), s23.mul(mpcObj, s23)), // c11
@@ -608,17 +816,7 @@ func (ast *AssocTestPlainMult) GetTractorStatsPlainMult() (*TractorRevealed, []i
 		rvSub(s12.mul(mpcObj, s23), s13.mul(mpcObj, s22)), // c13
 		rvSub(s12.mul(mpcObj, s13), s11.mul(mpcObj, s23)), // c23
 	}
-	yqSq := yq.mul(mpcObj, yq)
-	yqNorm := mpc_core.InitRVec(rtype.Zero(), npheno)
-	for k := 0; k < npheno; k++ {
-		for c := 0; c < ncov; c++ {
-			yqNorm[k] = yqNorm[k].Add(yqSq[k*ncov+c])
-		}
-	}
-	r1 := mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(append(cof, yqNorm)...)), dataBits, fracBits)
-	cofT := splitRVec(r1[:6*nsnps], 6, nsnps) // c'11, c'22, c'33, c'12, c'13, c'23
-	// sy = yᵀy - ‖YtQ‖², in raw units (it enters T' through the final 2^-k truncation)
-	sy := rvSub(tractorShares(rtype, pid, YtY, npheno, fracBits), r1[6*nsnps:])
+	cofT := splitRVec(mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(cof...)), dataBits, fracBits), 6, n)
 
 	/* Round 2: det' = s'·c' (first row) and num' = adj(S')·b' */
 
@@ -631,101 +829,90 @@ func (ast *AssocTestPlainMult) GetTractorStatsPlainMult() (*TractorRevealed, []i
 				row[1].mul(mpcObj, bP[1*npheno+k]), row[2].mul(mpcObj, bP[2*npheno+k])))
 		}
 	}
-	r2 := splitRVec(mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(out2...)), dataBits, fracBits), 1+3*npheno, nsnps)
+	r2 := splitRVec(mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(out2...)), dataBits, fracBits), 1+3*npheno, n)
 	detN := r2[0]
 	numN := r2[1:] // num'_x,k at x·npheno + k
 
 	/* Round 3: T'_k = (sy_k·det' - 2^k·num'_kᵀb'_k) / 2^k */
 
-	l3 := beaverPartition(mpcObj, append([]mpc_core.RVec{detN, sy}, numN...)...)
+	l3 := beaverPartition(mpcObj, append([]mpc_core.RVec{detN, t.sy}, numN...)...)
 	detP, syP, numP := l3[0], l3[1], l3[2:]
-	twoK := rtype.FromInt(1 << normExp)
+	twoK := rtype.FromInt(1 << t.normExp)
 	out3 := make([]mpc_core.RVec, npheno)
 	for k := 0; k < npheno; k++ {
 		quad := rvAdd(numP[0*npheno+k].mul(mpcObj, bP[0*npheno+k]),
 			numP[1*npheno+k].mul(mpcObj, bP[1*npheno+k]), numP[2*npheno+k].mul(mpcObj, bP[2*npheno+k]))
 		quad.MulScalar(twoK)
-		out3[k] = rvSub(syP.broadcast(k, nsnps).mul(mpcObj, detP), quad)
+		out3[k] = rvSub(syP.broadcast(k, n).mul(mpcObj, detP), quad)
 	}
-	TN := splitRVec(mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(out3...)), dataBits, fracBits+normExp), npheno, nsnps)
+	TN := splitRVec(mpcObj.TruncVec(mpcObj.BeaverReconstructVec(concatRVec(out3...)), dataBits, fracBits+t.normExp), npheno, n)
 
-	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor: secret-shared solve done")
+	/* 6. Reveal det', decrypt the dosage sums, prefilter, reveal the rest where it passes */
 
-	/* 5. Reveal det', decrypt the dosage sums, prefilter, reveal the rest where it passes */
-
-	res := &TractorRevealed{NTot: nrowsTotal, DF: df, NormExp: normExp}
 	detR := mpcObj.RevealSymVec(detN) // no-op on party 0
 	if pid == 0 {
-		return res, nil
+		return 0
 	}
-	res.Det = detR.ToFloat(fracBits)
+	det := detR.ToFloat(fracBits)
 
 	// Dosage sums: aggregated in CKKS and collectively decrypted, which reveals only the
 	// totals (never a party's local sum); rounded in TractorPrefilter/Finish.
-	sumsEnc, _, _, err := crypto.EncryptFloatMatrixRow(cryptoParams, rawSum[:])
+	sumsEnc, _, _, err := crypto.EncryptFloatMatrixRow(cryptoParams, loc.sum[:])
 	if err != nil {
 		log.Fatal(err)
 	}
 	sumsEnc = mpcObj.Network.AggregateCMat(cryptoParams, sumsEnc)
 	sumsDec := mpcObj.Network.CollectiveDecryptMat(cryptoParams, sumsEnc, -1)
-	sums := make([][]float64, tractorNumStreams)
+	var sums [tractorNumStreams][]float64
 	for x := range sums {
-		sums[x] = crypto.DecodeFloatVector(cryptoParams, sumsDec[x])[:nsnps]
+		sums[x] = crypto.DecodeFloatVector(cryptoParams, sumsDec[x])[:n]
 	}
-	res.SumA, res.SumAMR, res.SumEUR = sums[0], sums[1], sums[2]
 
-	res.Revealed = TractorPrefilter(res.Det, res.SumA, res.SumAMR, res.SumEUR, nrowsTotal, normExp,
+	pass := TractorPrefilter(det, sums[0], sums[1], sums[2], t.nrowsTotal, t.normExp,
 		config.TractorCountThreshold, config.TractorDetTol)
-	var idx []int
-	for j, ok := range res.Revealed {
+	copy(res.Det[lo:lo+n], det)
+	copy(res.SumA[lo:lo+n], sums[0])
+	copy(res.SumAMR[lo:lo+n], sums[1])
+	copy(res.SumEUR[lo:lo+n], sums[2])
+	copy(res.Revealed[lo:lo+n], pass)
+
+	// The reveal always covers all n SNPs of the chunk, with zero shares in place of the
+	// SNPs that fail the prefilter (both data parties know which those are; zeros reveal
+	// nothing). Revealing only the passing SNPs would make the message's size, and so the
+	// time party 0 waits at the chunk's AssertSync, depend on the chunk's pass count; with
+	// fixed-width shares (LElem256) every full chunk now sends the same number of bytes.
+	npass := 0
+	for _, ok := range pass {
 		if ok {
-			idx = append(idx, j)
+			npass++
 		}
 	}
-	log.LLvl1(time.Now().Format(time.RFC3339), "Tractor:", len(idx), "/", nsnps, "SNPs pass the det/count filter")
+	pieces := append(append([]mpc_core.RVec{cofT[0], cofT[1], cofT[2]}, numN...), TN...)
+	toReveal := mpc_core.InitRVec(rtype.Zero(), len(pieces)*n)
+	for p, v := range pieces {
+		for j, ok := range pass {
+			if ok {
+				toReveal[p*n+j] = v[j]
+			}
+		}
+	}
+	revealed := mpcObj.RevealSymVec(toReveal).ToFloat(fracBits)
 
-	pick := func(v mpc_core.RVec) mpc_core.RVec {
-		out := make(mpc_core.RVec, len(idx))
-		for i, j := range idx {
-			out[i] = v[j]
+	scatter := func(dst []float64, piece int) {
+		for j, ok := range pass {
+			if ok {
+				dst[lo+j] = revealed[piece*n+j]
+			}
 		}
-		return out
 	}
-	toReveal := []mpc_core.RVec{pick(cofT[0]), pick(cofT[1]), pick(cofT[2])}
-	for _, v := range numN {
-		toReveal = append(toReveal, pick(v))
-	}
-	for _, v := range TN {
-		toReveal = append(toReveal, pick(v))
-	}
-	var revealed []float64
-	if len(idx) > 0 {
-		revealed = mpcObj.RevealSymVec(concatRVec(toReveal...)).ToFloat(fracBits)
-	}
-
-	scatter := func(piece int) []float64 {
-		out := make([]float64, nsnps)
-		for j := range out {
-			out[j] = math.NaN()
-		}
-		for i, j := range idx {
-			out[j] = revealed[piece*len(idx)+i]
-		}
-		return out
-	}
-	res.C11, res.C22, res.C33 = scatter(0), scatter(1), scatter(2)
-	res.NumA, res.NumAMR, res.NumEUR = make([][]float64, npheno), make([][]float64, npheno), make([][]float64, npheno)
-	res.T = make([][]float64, npheno)
+	scatter(res.C11, 0)
+	scatter(res.C22, 1)
+	scatter(res.C33, 2)
 	for k := 0; k < npheno; k++ {
-		res.NumA[k] = scatter(3 + 0*npheno + k)
-		res.NumAMR[k] = scatter(3 + 1*npheno + k)
-		res.NumEUR[k] = scatter(3 + 2*npheno + k)
-		res.T[k] = scatter(3 + 3*npheno + k)
+		scatter(res.NumA[k], 3+0*npheno+k)
+		scatter(res.NumAMR[k], 3+1*npheno+k)
+		scatter(res.NumEUR[k], 3+2*npheno+k)
+		scatter(res.T[k], 3+3*npheno+k)
 	}
-
-	if config.Debug {
-		log.LLvl1(fmt.Sprintf("Tractor debug: det'[:3]=%v", res.Det[:Min(3, nsnps)]))
-	}
-
-	return res, snpIndex
+	return npass
 }

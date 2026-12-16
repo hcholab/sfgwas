@@ -39,6 +39,11 @@
 #      run with --fill-missing-variants at party 2. Checks that the placeholders are exactly
 #      the all-missing SNPs of party 2's genotype counts and that QC removes every one of them
 #      (gmiss 0.1 < party 2's share of the samples)   5 / 1e-9
+#   n  chunk boundaries: n=1,000, 40,000 SNPs in 9 blocks of ~4,400 (smaller than a chunk),
+#      3 phenotypes, QC on as in g, block 5 skipped (blocks_for_assoc_test), and
+#      tractor_chunk_snps = 8192 (one ciphertext), so ~29k kept SNPs run as 3 full chunks
+#      and a partial one, each spanning 2-3 blocks; count threshold 30 so that some SNPs in
+#      every chunk fail the prefilter   30 / 1e-6
 #
 # Each scenario directory holds fixture/, config/tractor/, a scripts symlink (QC/PCA
 # shell out to scripts/ relative to the working directory), party logs, oracle.log and
@@ -59,12 +64,12 @@ while getopts "o:b:p:j:h" opt; do
     b) BIN=$OPTARG ;;
     p) PY=$OPTARG ;;
     j) JOBS=$OPTARG ;;
-    *) sed -n '2,48p' "$0"; exit 2 ;;
+    *) sed -n '2,53p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l m)
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l m n)
 
 mkdir -p "$OUTROOT"
 OUTROOT=$(cd "$OUTROOT" && pwd)
@@ -74,7 +79,7 @@ if [ -z "$BIN" ]; then
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 
-# name -> "generator flags|count_threshold|det_tol|qc|npcs"
+# name -> "generator flags|count_threshold|det_tol|qc|npcs[|tractor_chunk_snps[|blocks_for_assoc_test]]"
 spec() {
   case $1 in
     a) echo "-n1 20 -n2 20 -m 30|5|1e-9|off|0" ;;
@@ -90,12 +95,13 @@ spec() {
     k) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
     l) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|2" ;;
     m) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
+    n) echo "-n1 500 -n2 500 -m 40000 -nblocks 9 -npheno 3 -missing 0.005 -bad-inds 0.05 -bad-snps 0.1 -rare 0.15|30|1e-6|blocks|0|8192|[0, 1, 2, 3, 5, 6, 7, 8]" ;;
     *) return 1 ;;
   esac
 }
 
-write_configs() { # dir index flags thr tol qc npcs
-  local dir=$1 idx=$2 thr=$4 tol=$5 qc=$6 npcs=$7
+write_configs() { # dir index flags thr tol qc npcs [chunk] [blocks]
+  local dir=$1 idx=$2 thr=$4 tol=$5 qc=$6 npcs=$7 chunk=${8:-} bfat=${9:-[]}
   local fix="$dir/fixture" base=$((63000 + 100 * idx))
   local n1 n2 m nb
   n1=$(wc -l < "$fix/party1/pheno.txt"); n2=$(wc -l < "$fix/party2/pheno.txt")
@@ -142,7 +148,7 @@ num_pcs_to_remove = $npcs
 num_oversampling = 5
 num_power_iters = 3
 use_cached_combined_q = false
-blocks_for_assoc_test = []
+blocks_for_assoc_test = $bfat
 pgen_batch_nsnp = 8192
 use_plain_mult_phase_3 = true
 use_eigen_cov_ortho = false
@@ -150,6 +156,7 @@ use_high_prec_cov_ortho = false
 use_tractor_phase_3 = true
 tractor_count_threshold = $thr
 tractor_det_tol = $tol
+$([ -n "$chunk" ] && echo "tractor_chunk_snps = $chunk")
 # not an sfgwas setting: sfkit adds it for its post-processing, and sfgwas must ignore it
 tractor_ancestry_labels = ["AMR", "EUR"]
 binding_ipaddr = "0.0.0.0"
@@ -291,9 +298,9 @@ prepare_pgen() { # dir [placeholders]
 }
 
 run_one() { # name index
-  local name=$1 idx=$2 s flags thr tol qc npcs
+  local name=$1 idx=$2 s flags thr tol qc npcs chunk bfat
   s=$(spec "$name") || { echo "$name: unknown scenario"; return 1; }
-  IFS='|' read -r flags thr tol qc npcs <<< "$s"
+  IFS='|' read -r flags thr tol qc npcs chunk bfat <<< "$s"
   local dir="$OUTROOT/$name"
   rm -rf "$dir"; mkdir -p "$dir"
   # shellcheck disable=SC2086
@@ -308,7 +315,7 @@ run_one() { # name index
       echo "$name: pgen data prepared by plink2, createSnpInfoFiles.py, computeGenoCounts.py and the converter; streams match the generator's"
     fi
   fi
-  write_configs "$dir" "$idx" "$flags" "$thr" "$tol" "$qc" "$npcs"
+  write_configs "$dir" "$idx" "$flags" "$thr" "$tol" "$qc" "$npcs" "$chunk" "$bfat"
   ln -sfn "$REPO/scripts" "$dir/scripts"
 
   local start rc=0 pids=()

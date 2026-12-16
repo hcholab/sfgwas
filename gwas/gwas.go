@@ -119,12 +119,20 @@ type Config struct {
 	// tractor_det_tol: minimum det(S) of the 3x3 covariate-adjusted Gram matrix of
 	// (A, X_AMR, X_EUR), in raw units (det grows like n^3). Both have the meaning of
 	// count_threshold and det_tol in the reference notebook (tractor.ipynb: 20, 1e-6).
+	//
+	// tractor_chunk_snps (optional, global): the protocol runs on chunks of this many SNPs
+	// (in the order of all blocks together), so its memory does not grow with the number
+	// of SNPs. Rounded up to whole ciphertexts (8192 SNPs at PN14QP438); <= 0 or unset
+	// means 65,536 (gwas.TractorDefaultChunkSNPs). Must be the same at every party (the
+	// hub checks). Larger chunks use more memory per chunk; smaller ones repeat a fixed
+	// per-chunk CKKS cost more often.
 	UseTractorPhase3      bool    `toml:"use_tractor_phase_3"`
 	TractorGenoPrefixA    string  `toml:"tractor_geno_prefix_a"`
 	TractorGenoPrefixAMR  string  `toml:"tractor_geno_prefix_amr"`
 	TractorGenoPrefixEUR  string  `toml:"tractor_geno_prefix_eur"`
 	TractorCountThreshold int     `toml:"tractor_count_threshold"`
 	TractorDetTol         float64 `toml:"tractor_det_tol"`
+	TractorChunkSNPs      int     `toml:"tractor_chunk_snps"`
 
 	PhenoFile  string `toml:"pheno_file"`
 	CovFile    string `toml:"covar_file"`
