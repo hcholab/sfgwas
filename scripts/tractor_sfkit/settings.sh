@@ -10,9 +10,11 @@ export CHROMS="$(seq 1 22)"
 export VCF_PATTERN='AFR.chr%d.aou.v9.phased.vcf.gz' MSP_PATTERN='AFR.chr%d.gnomix.msp.tsv.gz'   # EDIT: your file names
 export PSAM=$(ls $IN/*.psam | head -1) KEEP=$IN/sample_keep.txt PHENO=$IN/pheno.txt COV=$IN/cov.txt
 export AFR_CODE=3                                                      # EDIT: AFR's code in your MSP header
-export CV_PVAR_PATTERN='cv.chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # EDIT: the common-variant run's .pvar names
+export CV_PVAR_PATTERN='chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # the common-variant run's .pvar names
 export LIST=$W/prep/cv_list.txt JOBS=12
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
-# Pilot (section 8): set W above to a separate folder (W=~/tractor_pilot), then uncomment:
+# Pilot (section 8): in a copy of this file, change the W line to
+#   export W=~/tractor_pilot; export IN=~/tractor_real/input       (the same inputs, separate outputs)
+# then uncomment:
 # export PILOT=1 LIST=$W/prep/pilot_ids.txt

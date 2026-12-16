@@ -6,12 +6,16 @@ source "$(dirname "$(readlink -f "$0")")/common.sh"
 
 main() {
 cd $W/prep
-# step 0: the candidate SNP list = the common-variant run's SNPs that passed its QC, the same file at every party
-for c in $(seq 1 22); do grep -v '^#' $IN/$(printf "$CV_PVAR_PATTERN" $c) | cut -f3; done > cv_all.txt
+# step 0: the candidate SNP list = the common-variant run's SNPs that passed its QC, the same file at every party.
+# Its IDs take the VCFs' chromosome naming (chr22:... or 22:...), whatever the .pvar files use: extraction matches
+# them against the VCF's CHROM:POS:REF:ALT, and the md5 then compares across parties whose .pvar naming differs.
+vc1=$(bcftools index -s $IN/$(printf "$VCF_PATTERN" 1) | cut -f1 | head -1)
+case $vc1 in chr1) pre=chr ;; 1) pre= ;; *) echo "chr1's VCF names its chromosome '$vc1', not chr1 or 1"; exit 1 ;; esac
+for c in $(seq 1 22); do grep -v '^#' $IN/$(printf "$CV_PVAR_PATTERN" $c) | cut -f3; done | sed "s/^chr//; s/^/$pre/" > cv_all.txt
 [ "$(wc -l < cv_all.txt)" = "$(wc -l < $GKEEP)" ] || { echo "gkeep.txt needs one line per .pvar SNP: wrong run?"; exit 1; }
 paste cv_all.txt $GKEEP | awk '$2 != "0" && $2 != "1" {bad = 1; exit} $2 == "1" {print $1} END {exit bad}' > cv_list.txt \
   || { echo "gkeep.txt must hold only 0 and 1 lines"; exit 1; }
-echo "candidate SNPs: $(wc -l < cv_list.txt) of the $(wc -l < cv_all.txt) in the .pvar files"; md5sum cv_list.txt
+echo "candidate SNPs: $(wc -l < cv_list.txt) of the $(wc -l < cv_all.txt) in the .pvar files, as ${pre}N:POS:REF:ALT"; md5sum cv_list.txt
 # step 1: checks
 ref=$(bcftools query -l $IN/$(printf "$VCF_PATTERN" 1) | md5sum)
 for c in $CHROMS; do

@@ -52,7 +52,7 @@ Outside Docker, each data party also needs:
 Write these down and give every party the same copy:
 
 1. **Ancestry coding.** Ancestry 0 is AFR and ancestry 1 is everything else; use the study label `AFR,nonAFR`. Each party collapses its own MSP to this coding, using the AFR code from its own MSP header. AoU's G-nomix header is `EUR=0 EAS=1 NAT=2 AFR=3 SAS=4`. Secure Tractor is two-way only: Latino/AMR cohorts would need a k-way extension.
-2. **Variant naming.** Use the same genome build, the chromosome naming of the candidate list's IDs (`chr1` vs `1`) in the VCFs, and variant IDs `CHROM:POS:REF:ALT`, which Block B sets. Multiallelic records are split into one SNP per ALT allele, as the list names them: a listed `C:T` is taken from a `C → G,T` record, with the G calls as reference. Only SNPs are used.
+2. **Variant naming.** Use the same genome build, the same chromosome naming in every party's VCFs (`chr1` vs `1`; both sites' are `chr1`), and variant IDs `CHROM:POS:REF:ALT`, which Block B sets. The `.pvar` files may name chromosomes either way (AoU's IDs are `chr22:…`, MVP's `22:…`): Block A writes the candidate IDs in the VCFs' naming. Multiallelic records are split into one SNP per ALT allele, as the list names them: a listed `C:T` is taken from a `C → G,T` record, with the G calls as reference. Only SNPs are used.
 3. **SNP set.** AoU doesn't let its variant list leave the workbench, but it may send back the intersection with MVP's list (decided 2026-12-15).
    - **Candidates:** the SNPs that passed the common-variant SF-GWAS run's QC: the IDs of its 22 `.pvar` files whose line in that run's `gkeep.txt` is 1 (Block A step 0). The `.pvar` files alone list that run's input before QC, tens of millions of variants, because sfgwas applies QC inside the protocol. Every party holds the same `gkeep.txt`, because sfgwas reveals the QC filter to all of them, so the list is identical at every party. Compare its md5 across parties.
    - **Extraction:** every party extracts only the listed SNPs (`-k`), with no local MAF filter (`-q 0`).
@@ -83,7 +83,7 @@ Write these down and give every party the same copy:
    | Parameter | Value |
    |---|---|
    | `num_snps` | lines of `shared_snps.txt` (step 11 prints it) |
-   | `num_covs` | columns of `cov.txt`, PCs included (4 + 10 = 14 here) |
+   | `num_covs` | columns of `cov.txt`, PCs included (5 + 10 = 15 here: four covariates, the cohort indicator, then the PCs) |
    | `num_pcs_to_remove` | 0 (item 6) |
    | `skip_qc` | true (item 3); the other QC fields are then unused |
    | `tractor_count_threshold` | 20 |
@@ -160,11 +160,13 @@ export CHROMS="$(seq 1 22)"
 export VCF_PATTERN='AFR.chr%d.aou.v9.phased.vcf.gz' MSP_PATTERN='AFR.chr%d.gnomix.msp.tsv.gz'   # EDIT: your file names
 export PSAM=$(ls $IN/*.psam | head -1) KEEP=$IN/sample_keep.txt PHENO=$IN/pheno.txt COV=$IN/cov.txt
 export AFR_CODE=3                                                      # EDIT: AFR's code in your MSP header
-export CV_PVAR_PATTERN='cv.chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # EDIT: the common-variant run's .pvar names
+export CV_PVAR_PATTERN='chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # the common-variant run's .pvar names
 export LIST=$W/prep/cv_list.txt JOBS=12
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
-# Pilot (section 8): set W above to a separate folder (W=~/tractor_pilot), then uncomment:
+# Pilot (section 8): in a copy of this file, change the W line to
+#   export W=~/tractor_pilot; export IN=~/tractor_real/input       (the same inputs, separate outputs)
+# then uncomment:
 # export PILOT=1 LIST=$W/prep/pilot_ids.txt
 ```
 - **`KEEP`:** set `KEEP=` (empty) if `pheno.txt` has a row for every `.psam` sample.
@@ -179,16 +181,16 @@ export PATH=$HOME/libs/plink:$PATH                                     # EDIT: w
 bash ~/sfgwas/scripts/tractor_sfkit/blockA.sh ~/tractor_real/settings.sh
 ```
 Log: `$W/blockA.log`. Its steps, as commented in the script:
-- **Step 0:** the candidate list `cv_list.txt`, the `.pvar` IDs whose `gkeep.txt` line is 1.
+- **Step 0:** the candidate list `cv_list.txt`, the `.pvar` IDs whose `gkeep.txt` line is 1, with their chromosome written as the VCFs write it (`chr22:…` or `22:…`).
 - **Step 1:** per chromosome, checks that the VCF has chr1's samples, that the MSP has two header lines, and that its header gives AFR the code `AFR_CODE`.
 - **Step 2:** the two-way MSPs `msp2/chr*.tsv` (AFR → 0, every other code → 1), with the VCF's chromosome name.
 - **Step 3:** the pheno/cov table `pheno_cov.tsv` with the PCs appended, and the sample choice: `split/all.ids` and the MSPs cut to it, `msp2/chr*.sub.tsv`.
 What to check in the output:
-- **Candidate list:** its md5 must match every other party's. Its IDs must use the VCFs' chromosome names (`chr22:…` vs `22:…`). The count is the SNPs that passed the common-variant run's QC, a fraction of the `.pvar` total; it decides the run's size (section 2).
-- **PCs:** `table` says which covariate columns hold the PCs (here `cov5`..`cov14`). It stops if `Qpc.txt` doesn't have one value per sample.
+- **Candidate list:** its md5 must match every other party's. The line before the md5 says which naming its IDs got (`as chrN:POS:REF:ALT`); it must be the same at every party, since it comes from the VCFs. The count is the SNPs that passed the common-variant run's QC, a fraction of the `.pvar` total; it decides the run's size (section 2).
+- **PCs:** `table` says which covariate columns hold the PCs (here `cov6`..`cov15`). It stops if `Qpc.txt` doesn't have one value per sample.
 - **Chromosome names:** each line shows the VCF's and the MSP's. Either form is fine, because step 2 rewrites the MSP's to match the VCF's (a mismatch would silently give every SNP the last window's ancestry).
 - **Sample count:** `in both` is the number of usable samples. `split/all.ids` lists them in VCF order, and `msp2/chr*.sub.tsv` holds the MSPs cut to them. `split` stops if an MSP's sample order doesn't match the VCF.
-- **Constant columns:** `tractor_prep.py table` reports them. Step 8 still writes every `cov.txt` column, so the column count stays equal across parties.
+- **Constant columns:** `tractor_prep.py table` reports them. Step 8 still writes every `cov.txt` column, so the column count stays equal across parties. In this study `cov5`, the cohort indicator, is constant within each party and differs between them, so it stays; Block D's range check flags it as "constant in this party", which is expected.
 - **Different population names:** if your MSP header uses other names (e.g. `YRI=…`), the AFR check in step 1 stops the block. Set `AFR_CODE` to the code of the African reference group and edit that one check.
 
 **Block B: tract extraction** of the listed SNPs, one job per chromosome (hours). Run it in `tmux`.
@@ -283,7 +285,7 @@ Statistics are NaN where `valid` is false, which happens when a SNP fails the co
 ## 8. Pilot first (recommended)
 
 The real run is far larger than anything tested. A pilot exercises the same machinery on a slice of every chromosome: sfkit, two independent parties, 22 chromosome blocks, QC and the list exchange. Secure PCA too, if planned.
-1. Use a separate settings file, `~/tractor_pilot/settings.sh`, with `W=~/tractor_pilot` and the template's last line uncommented: `export PILOT=1 LIST=$W/prep/pilot_ids.txt`. Run every script below with it in place of `~/tractor_real/settings.sh`.
+1. Use a separate settings file, `~/tractor_pilot/settings.sh`: a copy of `~/tractor_real/settings.sh` with the `W` line changed to `export W=~/tractor_pilot; export IN=~/tractor_real/input` and the template's last line uncommented: `export PILOT=1 LIST=$W/prep/pilot_ids.txt`. The pilot reads the same input folder, so the VCFs aren't copied twice, and writes everything else into `~/tractor_pilot`. Run every script below with it in place of `~/tractor_real/settings.sh`.
 2. Run Block A. Then make the pilot slice from the candidate list and compare its md5 with the other party's. `pilot.sh` stops if the settings lack the pilot line:
    ```
    bash ~/sfgwas/scripts/tractor_sfkit/pilot.sh ~/tractor_pilot/settings.sh
