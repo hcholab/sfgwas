@@ -1,0 +1,244 @@
+Secure Tractor (SF-Tractor): MVP pilot data prep, step by step
+================================================================
+
+WHAT THIS COVERS
+
+The pilot takes the middle 2,000 candidate SNPs of each chromosome, 44,000 in all, through
+tract extraction. It ends with the list of those SNPs that your Tractor files cover
+(covered.mvp.txt), which you send to AoU. AoU sends back the intersection (shared_snps.txt),
+and the sfkit data folder is built from that in a later step.
+
+AoU has already done these steps on its side. The md5 values below are AoU's: where a step
+says yours must match, it must match exactly.
+
+Every script stops at its first problem. If one stops, or a check below doesn't come out as
+described, send us the error or the log before going on.
+
+The reasons behind each step are in TRACTOR_SFKIT_RUNBOOK.md in the sfgwas checkout
+(sections 3-8). The commands are for bash.
+
+sfgwas commit to use:  <COMMIT>
+
+
+STEP 1. THE MACHINE
+
+    df -h ~
+    nproc; free -g | head -2
+
+- Disk: the inputs (22 phased VCFs with their indexes, and 22 MSPs) plus a few GB for the
+  pilot. At about 23,000 samples, AoU's inputs took about 320 GB.
+- Cores: Block B (step 8) runs one single-core job per chromosome. Use JOBS = 22 if you have
+  at least 22 cores, otherwise the number of cores (step 5). Each job needs under 0.5 GB of RAM.
+- Use tmux (or screen) for steps 6-9, so a dropped connection doesn't kill the jobs.
+
+
+STEP 2. CODE
+
+    cd ~ && git clone https://github.com/hcholab/sfgwas.git
+    cd ~/sfgwas && git checkout <COMMIT> && git log -1 --oneline
+    cd ~ && git clone https://github.com/Atkinson-Lab/Tractor.git
+    cd ~/Tractor && git checkout 2860728 && ls scripts/extract_tracts.py
+
+If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout <COMMIT>"
+instead of the first line. git will say "detached HEAD": that is expected.
+
+Tractor 2860728 is the version AoU uses.
+
+
+STEP 3. TOOLS
+
+    for t in bcftools plink2 python3 tmux; do echo "$t: $(type -a $t 2>&1 | head -1)"; done
+    bcftools --version | head -1
+    python3 -c "import numpy, scipy, pandas; print('numpy', numpy.__version__, 'scipy', scipy.__version__, 'pandas', pandas.__version__)"
+
+You need:
+- bcftools 1.13 or newer;
+- plink2;
+- tmux;
+- python3 with numpy, scipy and pandas.
+Tractor's extract_tracts.py uses only Python's standard library.
+
+If a tool is missing and conda can reach conda-forge and bioconda, install it into a folder
+in your home directory:
+
+    conda create -y -p ~/envs/tractor --override-channels -c conda-forge -c bioconda 'bcftools>=1.13' plink2 tmux
+    echo 'export PATH=$PATH:$HOME/envs/tractor/bin' >> ~/.bashrc && source ~/.bashrc
+
+The folder goes at the END of PATH, so python3 stays the one that has numpy, scipy and
+pandas. Then rerun the check above.
+
+If a tool shows up as "is aliased to ...", the scripts can't see it, because scripts don't
+see aliases. Put its folder on PATH in step 5.
+
+Your versions don't have to match AoU's (bcftools 1.25, plink2 2.0.0-b.1.4).
+
+
+STEP 4. INPUTS
+
+    mkdir -p ~/tractor_real/input
+
+Copy, move or symlink these into that folder, all directly in it, with no subfolders:
+
+- From the LAI output:
+  - the phased VCF of each chromosome, 1-22, bgzipped, with its .tbi (or .csi) index;
+  - the local-ancestry MSP of each chromosome, gzipped (.msp.tsv.gz). Gzip any that aren't.
+- From MVP's side of the common-variant SF-GWAS run (the same run AoU took its files from):
+  - its 22 .pvar files;
+  - one .psam (more is fine if they are identical: the scripts use the first);
+  - sample_keep.txt, pheno.txt and cov.txt, exactly as given to that run (unscaled);
+  - Qpc.txt and gkeep.txt, from that run's cache/party<N>/ folder.
+
+Then:
+
+    touch ~/tractor_real/input/*.tbi      # use *.csi if your indexes are .csi
+    chmod -R a-w ~/tractor_real/input
+    ls ~/tractor_real/input | wc -l; du -sh ~/tractor_real/input
+    md5sum ~/tractor_real/input/*.psam | cut -d' ' -f1 | sort -u | wc -l
+    zcat ~/tractor_real/input/<your chr22 MSP file> | head -1
+
+The touch line stops bcftools warning that the index is older than the data file. chmod makes
+the folder read-only, so no step writes into it.
+
+What the checks should show:
+- The file count: 94 with a single .psam (66 LAI files, 22 .pvar, 1 .psam and 5 text files).
+- The .psam check: 1, meaning all .psam files are identical.
+- The MSP header line gives the AFR code you need in step 5. AoU's header is
+      #Subpopulation order/codes: EUR=0  EAS=1  NAT=2  AFR=3  SAS=4
+  which gives AFR_CODE=3. The header must contain "AFR=<code>" literally. If it names the
+  populations differently (e.g. YRI=...), tell us before going on.
+
+
+STEP 5. SETTINGS (one file for the full run, one for the pilot)
+
+    mkdir -p ~/tractor_pilot
+    cp ~/sfgwas/scripts/tractor_sfkit/settings.sh ~/tractor_real/settings.sh
+    nano ~/tractor_real/settings.sh
+
+In ~/tractor_real/settings.sh, set:
+- PARTY=mvp
+- VCF_PATTERN and MSP_PATTERN: your file names, with %d for the chromosome number, e.g.
+  'mvp.chr%d.phased.vcf.gz'.
+- AFR_CODE: the code from step 4's header.
+- CV_PVAR_PATTERN: the .pvar names. The default is 'chr%d.pvar'.
+- KEEP: leave it as $IN/sample_keep.txt. Set KEEP= (empty) only if the common-variant run had
+  no sample_keep.txt, i.e. pheno.txt has a row for every .psam sample.
+- JOBS=22, or your number of cores if fewer.
+- The PATH line: export PATH=$PATH:$HOME/envs/tractor/bin if you installed with conda in
+  step 3, or the folder that holds plink2/bcftools. Leave it as it is if they are already on
+  PATH.
+Leave every other line as it is.
+
+Then make the pilot's copy. It reads the same input folder and writes to ~/tractor_pilot:
+
+    cp ~/tractor_real/settings.sh ~/tractor_pilot/settings.sh
+    sed -i -e 's|^export W=~/tractor_real; export IN=\$W/input|export W=~/tractor_pilot; export IN=~/tractor_real/input|' \
+           -e 's|^# export PILOT=1|export PILOT=1|' ~/tractor_pilot/settings.sh
+
+Check it:
+
+    (source ~/tractor_pilot/settings.sh
+     echo "W=$W IN=$IN PARTY=$PARTY AFR_CODE=$AFR_CODE JOBS=$JOBS PILOT=$PILOT LIST=$LIST"
+     for c in 1 22; do ls $IN/$(printf "$VCF_PATTERN" $c) $IN/$(printf "$MSP_PATTERN" $c) $IN/$(printf "$CV_PVAR_PATTERN" $c); done
+     ls $PSAM $PHENO $COV $QPC $GKEEP $KEEP; command -v bcftools plink2 python3)
+
+It should print:
+- W=.../tractor_pilot and IN=.../tractor_real/input;
+- PARTY=mvp, your AFR_CODE and JOBS, PILOT=1 and LIST=.../tractor_pilot/prep/pilot_ids.txt;
+- the paths of the chr1 and chr22 VCF, MSP and .pvar files, and of the other inputs, with no
+  "No such file" errors;
+- the paths of bcftools, plink2 and python3.
+
+
+STEP 6. BLOCK A: checks, two-way MSPs, samples (minutes)
+
+    tmux new -s tractor
+    bash ~/sfgwas/scripts/tractor_sfkit/blockA.sh ~/tractor_pilot/settings.sh
+
+If you get disconnected, "tmux attach -t tractor" brings the session back. The output also goes
+to ~/tractor_pilot/blockA.log. What it should show:
+
+- The candidate list:
+      candidate SNPs: 14509164 of the 51595650 in the .pvar files, as chrN:POS:REF:ALT
+      76da20daa2673e9f89e07fd9b0848b66  cv_list.txt
+  That md5 is AoU's and yours MUST match it. Your .pvar IDs have no "chr" (22:...), unlike
+  AoU's. Block A writes the IDs the way your VCFs name chromosomes (chr22), so the two lists
+  come out identical. If the md5 differs, stop and send us these two lines.
+- One line per chromosome: "VCF chromosome: chrN  MSP chromosome: N" (or chrN). Either form
+  is fine, because Block A renames the MSP's chromosome to the VCF's.
+- The MSP header, then "MSP chromosomes now:" listing only chr1 ... chr22.
+- The pheno/cov table:
+  - 5 phenotypes, covariates cov1 ... cov15;
+  - "cov6..cov15 are the 10 PCs from --qpc, after cov.txt's 5 columns";
+  - "constant covariate column(s) left out of COVS ...: ['cov5']". cov5 is the cohort
+    indicator, which is constant within each site, so this is expected. If any other
+    column is listed, tell us.
+- "genotyped samples: ...; complete table rows: ...; in both: ...". "In both" is the number
+  of samples the study will use.
+
+
+STEP 7. THE PILOT SLICE (seconds)
+
+    bash ~/sfgwas/scripts/tractor_sfkit/pilot.sh ~/tractor_pilot/settings.sh
+
+It prints "pilot_ids.txt: 44000 SNPs ...", then each chromosome's 2,000 SNPs and their range.
+The last line must be exactly
+
+    d24e1ebbeae7501d8596feb158359d0c  pilot_ids.txt
+
+which is AoU's md5. If it differs, stop and tell us.
+
+
+STEP 8. BLOCK B: tract extraction of the pilot SNPs (about 15-30 min, rough)
+
+In the tmux session:
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_pilot/settings.sh
+
+All chromosomes run in parallel, JOBS at a time. Each job reads only its chromosome's pilot
+range. Each chromosome prints two lines when it finishes; a failure prints
+"chrN FAILED: see tractor_out/chrN.log".
+
+If a chromosome fails:
+1. Send us that log.
+2. Move its folder ~/tractor_pilot/prep/tractor_out/chrN aside. The script won't overwrite it.
+3. Rerun only that chromosome:
+       bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_pilot/settings.sh N
+
+When it's done, a one-line summary:
+
+    awk '/ listed IDs on .* kept/ {n++; if (min == "" || $1 < min) min = $1; if ($1 > max) max = $1} /FAILED/ {f = f " " $1} END {print n " of 22 chromosomes done; kept per chromosome: " min " to " max " of 2000" (f ? "; FAILED:" f : "")}' ~/tractor_pilot/blockB.log
+
+Expect "22 of 22", with "kept" somewhat below 2000 per chromosome. Only SNPs are kept, and
+listed SNPs missing from your VCF drop out. Your chr22 check found 96% of the listed SNPs.
+A count near 0 means something is wrong.
+
+How long it took, from the files' times (fastest and slowest chromosome, in minutes):
+
+    cd ~/tractor_pilot/prep && for f in tractor_out/chr*.log; do echo "$(( ($(stat -c %Y $f) - $(stat -c %Y extract_jobs.txt)) / 60 )) $f"; done | sort -n | sed -n '1p;$p'
+
+
+STEP 9. BLOCK C: the candidate SNPs your Tractor files cover (seconds)
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockC.sh ~/tractor_pilot/settings.sh
+
+It writes ~/tractor_pilot/prep/covered.mvp.txt. The line
+"not in the candidate list (must be 0)" must say 0. Then come the file's line count and md5.
+
+
+STEP 10. WHAT TO SEND BACK
+
+Send these to the study lead, who passes them on to AoU:
+1. ~/tractor_pilot/prep/covered.mvp.txt (it holds only variant IDs) and its md5 from step 9;
+2. confirmation that the md5s of steps 6 (cv_list.txt) and 7 (pilot_ids.txt) matched;
+3. the summary line and the timing from step 8.
+
+AoU intersects your list with its own and sends back shared_snps.txt with its md5. When it
+arrives:
+1. Copy it into ~/tractor_pilot/prep (run "chmod u+w ~/tractor_pilot/prep" first if needed).
+2. Check it:
+       md5sum ~/tractor_pilot/prep/shared_snps.txt
+The next step, Block D (the sfkit data folder, with the agreed scales.tsv), comes with
+separate instructions.
+
+Please don't start the full run (~/tractor_real) until the study lead says so. The full
+extraction takes days, and its size is still being settled.
