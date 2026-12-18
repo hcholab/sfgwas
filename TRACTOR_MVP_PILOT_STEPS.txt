@@ -17,7 +17,7 @@ described, send us the error or the log before going on.
 The reasons behind each step are in TRACTOR_SFKIT_RUNBOOK.md in the sfgwas checkout
 (sections 3-8). The commands are for bash.
 
-sfgwas commit to use:  <COMMIT>
+sfgwas commit to use:  398a631
 
 
 STEP 1. THE MACHINE
@@ -35,11 +35,11 @@ STEP 1. THE MACHINE
 STEP 2. CODE
 
     cd ~ && git clone https://github.com/hcholab/sfgwas.git
-    cd ~/sfgwas && git checkout <COMMIT> && git log -1 --oneline
+    cd ~/sfgwas && git checkout 398a631 && git log -1 --oneline
     cd ~ && git clone https://github.com/Atkinson-Lab/Tractor.git
     cd ~/Tractor && git checkout 2860728 && ls scripts/extract_tracts.py
 
-If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout <COMMIT>"
+If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout 398a631"
 instead of the first line. git will say "detached HEAD": that is expected.
 
 Tractor 2860728 is the version AoU uses.
@@ -225,12 +225,68 @@ It writes ~/tractor_pilot/prep/covered.mvp.txt. The line
 "not in the candidate list (must be 0)" must say 0. Then come the file's line count and md5.
 
 
-STEP 10. WHAT TO SEND BACK
+STEP 10. ANCESTRY FILTER: sample_keep_tractor.txt (about a minute)
+
+Both sites keep only samples that are two-way AFR/EUR admixed, judged from their own MSPs.
+The rule, over all 22 chromosomes, with windows weighted by length in bp:
+    AFR >= 10%  and  EUR >= 12.5%  and  EAS + NAT + SAS <= 5%
+(the first two are the Tractor paper's; the third keeps "nonAFR" mostly EUR). AoU applies
+the same rule. This step writes the list of samples that pass:
+
+    (source ~/tractor_real/settings.sh
+     python3 -I - <<'EOF'
+import gzip, os
+import numpy as np
+W, IN, pattern = os.environ["W"], os.environ["IN"], os.environ["MSP_PATTERN"]
+total = None  # bp called as each ancestry, per haplotype
+for c in os.environ["CHROMS"].split():
+    with gzip.open(os.path.join(IN, pattern % int(c)), "rt") as f:
+        codes = dict(x.split("=") for x in f.readline().split(":", 1)[1].split())
+        names = sorted(codes, key=lambda n: int(codes[n]))
+        cols = f.readline().rstrip("\n").split("\t")[6:]
+        if total is None:
+            assert "AFR" in names and "EUR" in names, f"the MSP header names {names}: AFR and EUR are needed"
+            haps, total = cols, np.zeros((len(names), len(cols)))
+        assert cols == haps, f"chr{c}: other samples than in chr1's MSP"
+        hap = np.arange(len(haps))
+        for line in f:  # one row per window
+            x = line.rstrip("\n").split("\t")
+            total[np.array(x[6:], dtype=int), hap] += int(x[2]) - int(x[1])
+both = total[:, 0::2] + total[:, 1::2]
+frac = dict(zip(names, both / both.sum(axis=0)))
+afr, eur = frac["AFR"], frac["EUR"]
+other = 1 - afr - eur
+ok = (afr >= 0.10) & (eur >= 0.125) & (other <= 0.05)
+ids = [h[:-2] for h in haps[0::2]]
+out = os.path.join(W, "sample_keep_tractor.txt")
+with open(out, "w") as f:
+    f.write("".join(s + "\n" for s, k in zip(ids, ok) if k))
+print(f"kept {ok.sum()} of {len(ids)} samples -> {out}")
+print(f"  failing AFR >= 10%: {(afr < 0.10).sum()}; EUR >= 12.5%: {(eur < 0.125).sum()};"
+      f" EAS+NAT+SAS <= 5%: {(other > 0.05).sum()} (a sample can fail several)")
+EOF
+    )
+
+It should end with "kept N of M samples -> .../tractor_real/sample_keep_tractor.txt", where M
+is the number of samples in your MSPs, and a line saying how many samples fail each part of
+the rule. If it stops with "AFR and EUR are needed", your MSP header names the populations
+differently: tell us before going on.
+
+Then point both settings files at the list:
+
+    echo 'export TRACTOR_KEEP=~/tractor_real/sample_keep_tractor.txt' | tee -a ~/tractor_real/settings.sh ~/tractor_pilot/settings.sh
+
+Nothing before Block D uses it: Blocks A-C keep all samples. Block D (separate instructions)
+then puts only these samples into the sfkit data folder.
+
+
+STEP 11. WHAT TO SEND BACK
 
 Send these to the study lead, who passes them on to AoU:
 1. ~/tractor_pilot/prep/covered.mvp.txt (it holds only variant IDs) and its md5 from step 9;
 2. confirmation that the md5s of steps 6 (cv_list.txt) and 7 (pilot_ids.txt) matched;
-3. the summary line and the timing from step 8.
+3. the summary line and the timing from step 8;
+4. the two lines printed in step 10 ("kept N of M samples" and the failure counts).
 
 AoU intersects your list with its own and sends back shared_snps.txt with its md5. When it
 arrives:

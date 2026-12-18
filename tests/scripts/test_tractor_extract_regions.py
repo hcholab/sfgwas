@@ -53,11 +53,12 @@ STUB = textwrap.dedent("""\
     p.add_argument("--output-dir"); p.add_argument("--compress-output", action="store_true")
     a = p.parse_args()
     prefix = os.path.basename(a.vcf)[:-len(".vcf.gz")]
-    with gzip.open(a.vcf, "rt") as f, gzip.open(os.path.join(a.output_dir, prefix + ".anc0.hapcount.txt.gz"), "wt") as o:
-        for line in f:
-            if not line.startswith("##"):
-                fields = line.lstrip("#").rstrip("\\n").split("\\t")
-                o.write("\\t".join(fields[:5] + fields[9:]) + "\\n")
+    with gzip.open(a.vcf, "rt") as f:
+        rows = ["\\t".join(line.lstrip("#").rstrip("\\n").split("\\t")[:5] + line.rstrip("\\n").split("\\t")[9:]) + "\\n"
+                for line in f if not line.startswith("##")]
+    for stream in ("anc0.hapcount", "anc0.dosage", "anc1.dosage", "anc1.hapcount"):  # Tractor's four files
+        with gzip.open(os.path.join(a.output_dir, f"{prefix}.{stream}.txt.gz"), "wt") as o:
+            o.writelines(rows)
 """)
 
 

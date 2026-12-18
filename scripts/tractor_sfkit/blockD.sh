@@ -20,9 +20,18 @@ for c in $CHROMS; do cmp -s data/geno/ch$c.psam data/geno/ch1.psam || { echo "ch
 cmp <(sort shared_snps.txt) <(grep -hv '^#' data/geno/ch*.pvar | cut -f3 | sort) \
   || { echo "the PGENs don't hold exactly the shared SNPs"; exit 1; }
 echo "the PGENs hold the $(wc -l < shared_snps.txt) shared SNPs"
-# step 8: sample_keep.txt (= the PGEN samples), pheno.txt / cov.txt in that order, scaled
-awk 'NR > 1 {print $1}' data/geno/ch1.psam > data/sample_keep.txt
-cmp data/sample_keep.txt split/all.ids || { echo "sample_keep.txt differs from split/all.ids"; exit 1; }
+# step 8: sample_keep.txt (= the PGEN samples, or those listed in TRACTOR_KEEP if set), pheno.txt / cov.txt in that
+# order, scaled. Every later step (genotype counts, Tractor streams, NUM_INDS) follows sample_keep.txt.
+awk 'NR > 1 {print $1}' data/geno/ch1.psam > data/pgen_samples.txt
+cmp data/pgen_samples.txt split/all.ids || { echo "the PGEN samples differ from split/all.ids"; exit 1; }
+if [ -n "${TRACTOR_KEEP:-}" ]; then
+  [ -f "$TRACTOR_KEEP" ] || { echo "TRACTOR_KEEP: no file $TRACTOR_KEEP"; exit 1; }
+  awk 'NR == FNR {k[$1]; next} $1 in k' "$TRACTOR_KEEP" data/pgen_samples.txt > data/sample_keep.txt
+  [ -s data/sample_keep.txt ] || { echo "TRACTOR_KEEP: none of its IDs are PGEN samples (VCF sample names)"; exit 1; }
+  echo "TRACTOR_KEEP: $(wc -l < data/sample_keep.txt) of the $(wc -l < data/pgen_samples.txt) PGEN samples kept"
+else
+  cp data/pgen_samples.txt data/sample_keep.txt
+fi
 python3 -I $REPO/scripts/tractor_prep.py scale --table pheno_cov.tsv --scales scales.tsv \
   --samples data/sample_keep.txt --pheno-out data/pheno.txt --cov-out data/cov.txt
 # step 9: SNP info files, and genotype counts (read only by QC, which this study skips; both scripts loop over chromosomes 1-22)

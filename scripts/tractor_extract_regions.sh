@@ -18,7 +18,7 @@
 #   -b/-e  range to cover (default: the MSP's first window start to its last window end).
 #       Always clipped to the MSP's range: extract_tracts.py skips sites before the first
 #       window but gives sites after the last one that window's ancestry calls.
-#   -w  window length in bp (default 1000000)
+#   -w  window length in bp (default 1000000); a record goes to the window holding its POS
 #   -j  windows processed at once (default 12)
 #   -q  minor allele frequency cutoff, computed on the kept samples (default 0.05)
 #   -i  set every variant's ID to CHROM:POS:REF:ALT, in the filtered VCFs and so in the Tractor
@@ -100,7 +100,9 @@ one() { # id start end
     # dense cohort VCF, so it re-reads them for every position: 30x slower in a test.
     # Multiallelic records are split, then the SNPs listed with their exact alleles kept.
     # ID=@ is read relative to OUT: bcftools cannot parse a path with spaces there.
-    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -T "$OUT/keep.pos" "$VCF" -Ou 2> "$log" \
+    # -r also returns a record that starts in the previous window and overlaps this one (a long
+    # REF); POS>=start keeps each record in the one window holding its POS.
+    bcftools view -S "$SAMPLES" -r "$CHROM:$2-$3" -T "$OUT/keep.pos" -i "POS>=$2" "$VCF" -Ou 2> "$log" \
       | bcftools norm -m-any -Ou 2>> "$log" \
       | bcftools view -m2 -M2 -v snps -q "$MAF:minor" -Ou 2>> "$log" \
       | bcftools annotate --set-id '%CHROM:%POS:%REF:%ALT' -Ou 2>> "$log" \

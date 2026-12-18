@@ -115,7 +115,8 @@ Plan about 1.2 TB of disk for AoU at full scale. The workbench VM had 92 GB free
 Time, at AoU scale (rough):
 - **Block B, extraction:** `extract_tracts.py` took 0.03 s per variant at 10k samples and 0.22 s at 40k (measured on the lab server). At 23k samples that is ~0.1 s, so ~8 M variants ≈ 230 job-hours: about 15–20 h on 16 vCPUs, bounded by chr1/chr2.
   - A synthetic test on 2026-12-16, on the same server, measured about 4× more: 0.11 s per variant at 10k samples and 0.43 s at 23k. Time the pilot's Block B on your own VM (its log has each chromosome's SNP count) before sizing the full run.
-  - Each chromosome job runs on one core, so `JOBS` = 12 cores is about the useful maximum: chr1 alone is about 8% of the SNPs.
+  - The AoU pilot (2026-12-18, real data, 23,018 samples, one window per chromosome) took 14–17 min per ~2,000 SNPs: 0.42–0.51 s per SNP. At ~13M SNPs that is ~1,600 job-hours.
+  - With one window per chromosome, chr1 (about 8% of the SNPs) alone takes ~5 days on one core. Windows spread the work over every core (section 5, Block B): at 64 vCPUs about 1–2 days, as 64 processes on hyperthreaded vCPUs run slower each than 22 did.
 - **Step 10, converter:** about 2 h. Measured: 3,000 SNPs × 23,018 samples × 3 streams in 2.7 s, 0.9 GB RAM.
 - **Secure run:** about 8–9 h by linear extrapolation from chr22. Memory: see the note at the end of section 7.
 
@@ -162,8 +163,11 @@ export PSAM=$(ls $IN/*.psam | head -1) KEEP=$IN/sample_keep.txt PHENO=$IN/pheno.
 export AFR_CODE=3                                                      # EDIT: AFR's code in your MSP header
 export CV_PVAR_PATTERN='chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # the common-variant run's .pvar names
 export LIST=$W/prep/cv_list.txt JOBS=12
+export WINDOW=1000000000 WJOBS=1   # Block B: window length in bp, and windows per chromosome at once (JOBS x WJOBS cores)
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
+# Optional: only these samples (one VCF sample name per line) enter the study, applied by Block D step 8:
+# export TRACTOR_KEEP=$W/sample_keep_tractor.txt
 # Pilot (section 8): in a copy of this file, change the W line to
 #   export W=~/tractor_pilot; export IN=~/tractor_real/input       (the same inputs, separate outputs)
 # then uncomment:
@@ -193,15 +197,16 @@ What to check in the output:
 - **Constant columns:** `tractor_prep.py table` reports them. Step 8 still writes every `cov.txt` column, so the column count stays equal across parties. In this study `cov5`, the cohort indicator, is constant within each party and differs between them, so it stays; Block D's range check flags it as "constant in this party", which is expected.
 - **Different population names:** if your MSP header uses other names (e.g. `YRI=…`), the AFR check in step 1 stops the block. Set `AFR_CODE` to the code of the African reference group and edit that one check.
 
-**Block B: tract extraction** of the listed SNPs, one job per chromosome (hours). Run it in `tmux`.
+**Block B: tract extraction** of the listed SNPs, `JOBS` chromosomes at a time (hours to days). Run it in `tmux`.
 ```
 bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh
 ```
 Log: `$W/blockB.log`, appended at every run.
-- **What one job does:**
-  - It subsets its chromosome's VCF to `split/all.ids` (in that order, matching the MSP).
-  - It splits multiallelic records, keeps the SNPs listed in `$LIST` (no MAF filter: `-q 0`), and sets IDs to `CHROM:POS:REF:ALT`.
-  - It runs `extract_tracts.py --num-ancs 2`. That gives `tractor_out/chr<N>/r001.anc{0,1}.{hapcount,dosage}.txt.gz` and the filtered VCF `tractor_out/chr<N>/vcf/r001.vcf.gz`.
+- **What one chromosome's job does:**
+  - It cuts the chromosome into windows of `WINDOW` bp and works on `WJOBS` of them at a time, each on one core, in `tractor_out/chr<N>/win`.
+  - Per window, it subsets the VCF to `split/all.ids` (in that order, matching the MSP), splits multiallelic records, keeps the SNPs listed in `$LIST` (no MAF filter: `-q 0`), sets IDs to `CHROM:POS:REF:ALT`, and runs `extract_tracts.py --num-ancs 2`. A record belongs to the window holding its POS.
+  - `tractor_merge_windows.sh` then joins the windows into `tractor_out/chr<N>/r001.anc{0,1}.{hapcount,dosage}.txt.gz` and the filtered VCF `tractor_out/chr<N>/vcf/r001.vcf.gz`, the files Blocks C and D read. It checks that every window has the same samples, that all four files hold the windows' IDs in order, that no ID comes twice and that the VCF has every record, then removes the windows' data files (their logs stay in `win/`). With one window it just moves the files.
+- **Windows and cores:** up to `JOBS` × `WJOBS` processes run at once. The template's `WINDOW=1000000000 WJOBS=1` is one window per chromosome, as before. For the full run on a large VM, use about 2 Mb windows and `JOBS` × `WJOBS` = the vCPU count, e.g. `JOBS=8 WINDOW=2000000 WJOBS=8` on 64 vCPUs, so chr1 doesn't run alone on one core for days. Windows change no result: on mock data the joined files and VCF records were identical to a one-window run (`tests/scripts/test_tractor_merge_windows.py`).
 - **The per-chromosome line** says how many listed IDs were found. At AoU these counts stay on the workbench.
 - **Subsetting first matters:** `extract_tracts.py` slows down faster than linearly with sample count.
 - **If a chromosome fails:** read its log, then move its `tractor_out/chr<N>` folder aside by hand, because the script won't overwrite it. Rerun only that chromosome by naming it after the settings file: `bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh <N>`.
@@ -247,7 +252,7 @@ bash ~/sfgwas/scripts/tractor_sfkit/blockD.sh ~/tractor_real/settings.sh
 ```
 Log: `$W/blockD.log`. Its steps, as commented in the script:
 - **Step 7:** per chromosome, the VCF of exactly the shared SNPs (`shared_vcf/`), sorted by position, REF and ALT, then the PGEN from it (`data/geno/`). It checks that the PGENs hold exactly `shared_snps.txt`.
-- **Step 8:** `data/sample_keep.txt`, then `data/pheno.txt` and `data/cov.txt` in that order, scaled by `scales.tsv`, with the range check.
+- **Step 8:** `data/sample_keep.txt`, then `data/pheno.txt` and `data/cov.txt` in that order, scaled by `scales.tsv`, with the range check. `sample_keep.txt` holds every PGEN sample, or with `TRACTOR_KEEP` set in the settings file only those listed there (one VCF sample name per line, e.g. the ancestry filter's `sample_keep_tractor.txt`); the log prints how many were kept. All later steps follow it, so changing `TRACTOR_KEEP` means rerunning block D.
 - **Step 9:** the SNP info files and genotype counts.
 - **Step 10:** the Tractor streams, `data/tractor/`.
 - **Step 11:** the numbers for the study form, and the fingerprints.

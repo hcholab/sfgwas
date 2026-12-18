@@ -12,8 +12,11 @@ export PSAM=$(ls $IN/*.psam | head -1) KEEP=$IN/sample_keep.txt PHENO=$IN/pheno.
 export AFR_CODE=3                                                      # EDIT: AFR's code in your MSP header
 export CV_PVAR_PATTERN='chr%d.pvar' QPC=$IN/Qpc.txt GKEEP=$IN/gkeep.txt   # the common-variant run's .pvar names
 export LIST=$W/prep/cv_list.txt JOBS=12
+export WINDOW=1000000000 WJOBS=1   # Block B: window length in bp, and windows per chromosome at once (JOBS x WJOBS cores)
 export CONVERTER=$REPO/scripts/convert_tractor_to_blocks.py
 export PATH=$HOME/libs/plink:$PATH                                     # EDIT: wherever plink2 lives, if not on PATH
+# Optional: only these samples (one VCF sample name per line) enter the study, applied by Block D step 8:
+# export TRACTOR_KEEP=$W/sample_keep_tractor.txt
 # Pilot (section 8): in a copy of this file, change the W line to
 #   export W=~/tractor_pilot; export IN=~/tractor_real/input       (the same inputs, separate outputs)
 # then uncomment:
