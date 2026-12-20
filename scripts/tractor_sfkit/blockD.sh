@@ -7,17 +7,19 @@ source "$(dirname "$(readlink -f "$0")")/common.sh"
 
 main() {
 cd $W/prep
-md5sum $LIST shared_snps.txt scales.tsv
+md5sum shared_snps.txt scales.tsv; chr_md5 $LIST
+# shared_snps.txt has chrN names at every party; this party's Tractor files, VCFs and PGENs use its own VCF naming
+case $(head -n 1 $LIST) in chr*) chr_names shared_snps.txt ;; *) chr_names shared_snps.txt | sed 's/^chr//' ;; esac > shared_snps.local.txt
 # step 7: per chromosome, a VCF of exactly the shared SNPs in position/REF/ALT order, then the PGEN from it
 mkdir -p shared_vcf data/geno
 printf '%s\n' $CHROMS | xargs -P $JOBS -I{} bash -c '
   python3 -I $REPO/scripts/tractor_prep.py shared-vcf --vcf tractor_out/chr{}/vcf/r001.vcf.gz \
-    --tractor-prefix tractor_out/chr{}/r001 --shared shared_snps.txt --out shared_vcf/chr{}.vcf.gz \
+    --tractor-prefix tractor_out/chr{}/r001 --shared shared_snps.local.txt --out shared_vcf/chr{}.vcf.gz \
     > shared_vcf/chr{}.log 2>&1 || { echo "chr{}: shared-vcf FAILED (see shared_vcf/chr{}.log)"; exit 255; }
   plink2 --threads 1 --memory 4000 --vcf shared_vcf/chr{}.vcf.gz --make-pgen --out data/geno/ch{} > /dev/null \
     || { echo "chr{}: plink2 FAILED (see data/geno/ch{}.log)"; exit 255; }'
 for c in $CHROMS; do cmp -s data/geno/ch$c.psam data/geno/ch1.psam || { echo "chr$c: samples differ from chr1"; exit 1; }; done
-cmp <(sort shared_snps.txt) <(grep -hv '^#' data/geno/ch*.pvar | cut -f3 | sort) \
+cmp <(sort shared_snps.local.txt) <(grep -hv '^#' data/geno/ch*.pvar | cut -f3 | sort) \
   || { echo "the PGENs don't hold exactly the shared SNPs"; exit 1; }
 echo "the PGENs hold the $(wc -l < shared_snps.txt) shared SNPs"
 # step 8: sample_keep.txt (= the PGEN samples, or those listed in TRACTOR_KEEP if set), pheno.txt / cov.txt in that
@@ -44,7 +46,7 @@ python3 -I $CONVERTER --tractor-prefix tractor_out/chr%d/r001 --geno-prefix data
 # step 11: numbers for the study form, and fingerprints to compare with the other parties
 echo "NUM_INDS=$(wc -l < data/sample_keep.txt)  num_snps=$(wc -l < data/snp_ids.txt)" \
      " num_covs=$(awk '{print NF; exit}' data/cov.txt)  phenotypes=$(awk '{print NF; exit}' data/pheno.txt)"
-md5sum shared_snps.txt scales.tsv data/snp_ids.txt data/chrom_sizes.txt
+md5sum shared_snps.txt scales.tsv data/chrom_sizes.txt; chr_md5 data/snp_ids.txt
 }
 
 main 2>&1 | tee $W/blockD.log

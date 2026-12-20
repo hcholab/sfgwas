@@ -9,7 +9,9 @@ OTHER=${ARGS[0]}
 
 main() {
 cd $W/prep && md5sum $OTHER
-LC_ALL=C comm -12 <(LC_ALL=C sort $OTHER) covered.$PARTY.txt > shared_snps.txt
+export LC_ALL=C
+comm -12 <(chr_names $OTHER | sort) <(chr_names covered.$PARTY.txt | sort) > shared_snps.txt
+[ -s shared_snps.txt ] || { echo "the two lists share no SNP: compare their first lines"; head -n 2 $OTHER covered.$PARTY.txt; exit 1; }
 wc -l shared_snps.txt; md5sum shared_snps.txt
 }
 

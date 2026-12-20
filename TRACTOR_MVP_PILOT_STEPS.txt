@@ -11,13 +11,16 @@ and the sfkit data folder is built from that in a later step.
 AoU has already done these steps on its side. The md5 values below are AoU's: where a step
 says yours must match, it must match exactly.
 
+If you already ran steps 6-8 with sfgwas 398a631 or 210555d, keep their outputs: the newer
+commit doesn't change them. Update sfgwas (step 2), then continue from step 9.
+
 Every script stops at its first problem. If one stops, or a check below doesn't come out as
 described, send us the error or the log before going on.
 
 The reasons behind each step are in TRACTOR_SFKIT_RUNBOOK.md in the sfgwas checkout
 (sections 3-8). The commands are for bash.
 
-sfgwas commit to use:  398a631
+sfgwas commit to use:  <COMMIT>
 
 
 STEP 1. THE MACHINE
@@ -35,11 +38,11 @@ STEP 1. THE MACHINE
 STEP 2. CODE
 
     cd ~ && git clone https://github.com/hcholab/sfgwas.git
-    cd ~/sfgwas && git checkout 398a631 && git log -1 --oneline
+    cd ~/sfgwas && git checkout <COMMIT> && git log -1 --oneline
     cd ~ && git clone https://github.com/Atkinson-Lab/Tractor.git
     cd ~/Tractor && git checkout 2860728 && ls scripts/extract_tracts.py
 
-If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout 398a631"
+If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout <COMMIT>"
 instead of the first line. git will say "detached HEAD": that is expected.
 
 Tractor 2860728 is the version AoU uses.
@@ -158,14 +161,15 @@ If you get disconnected, "tmux attach -t tractor" brings the session back. The o
 to ~/tractor_pilot/blockA.log. What it should show:
 
 - The candidate list:
-      candidate SNPs: 14509164 of the 51595650 in the .pvar files, as chrN:POS:REF:ALT
-      76da20daa2673e9f89e07fd9b0848b66  cv_list.txt
-  That md5 is AoU's and yours MUST match it. Your .pvar IDs have no "chr" (22:...), unlike
-  AoU's. Block A writes the IDs the way your VCFs name chromosomes (chr22), so the two lists
-  come out identical. If the md5 differs, stop and send us these two lines.
-- One line per chromosome: "VCF chromosome: chrN  MSP chromosome: N" (or chrN). Either form
-  is fine, because Block A renames the MSP's chromosome to the VCF's.
-- The MSP header, then "MSP chromosomes now:" listing only chr1 ... chr22.
+      candidate SNPs: 14509164 of the 51595650 in the .pvar files, as N:POS:REF:ALT (the VCFs' naming)
+      76da20daa2673e9f89e07fd9b0848b66  cv_list.txt (with chrN names, to compare across parties)
+  That md5 is AoU's and yours MUST match it. Your VCFs name chromosomes 22 and AoU's chr22, so
+  your cv_list.txt has 22:... IDs. The md5 shown is of the list with chr22 names, which is the
+  same at both sites. A plain "md5sum cv_list.txt" gives another value, and that is fine. If
+  the md5 shown differs, stop and send us these two lines.
+- One line per chromosome: "VCF chromosome: N  MSP chromosome: N". If the MSP's name differs
+  from the VCF's, Block A renames it to match.
+- The MSP header, then "MSP chromosomes now:" listing only 1 ... 22, the VCFs' names.
 - The pheno/cov table:
   - 5 phenotypes, covariates cov1 ... cov15;
   - "cov6..cov15 are the 10 PCs from --qpc, after cov.txt's 5 columns";
@@ -183,7 +187,7 @@ STEP 7. THE PILOT SLICE (seconds)
 It prints "pilot_ids.txt: 44000 SNPs ...", then each chromosome's 2,000 SNPs and their range.
 The last line must be exactly
 
-    d24e1ebbeae7501d8596feb158359d0c  pilot_ids.txt
+    d24e1ebbeae7501d8596feb158359d0c  pilot_ids.txt (with chrN names, to compare across parties)
 
 which is AoU's md5. If it differs, stop and tell us.
 
@@ -223,6 +227,11 @@ STEP 9. BLOCK C: the candidate SNPs your Tractor files cover (seconds)
 
 It writes ~/tractor_pilot/prep/covered.mvp.txt. The line
 "not in the candidate list (must be 0)" must say 0. Then come the file's line count and md5.
+
+The IDs in this file have chr22 names even though your VCFs use 22, because AoU intersects it
+with its own list. Check that they do:
+
+    head -2 ~/tractor_pilot/prep/covered.mvp.txt        # chr10:..., not 10:...
 
 
 STEP 10. ANCESTRY FILTER: sample_keep_tractor.txt (about a minute)

@@ -12,7 +12,7 @@ export WINDOW=${WINDOW:-1000000000} WJOBS=${WJOBS:-1}
 
 main() {
 cd $W/prep && mkdir -p tractor_out
-md5sum $LIST
+chr_md5 $LIST
 for c in $CHROMS; do
   if [ -n "${PILOT:-}" ]; then awk -F'\t' -v c=$c '$1 == c {print $1, "-b", $3, "-e", $4}' pilot_ranges.tsv; else echo $c; fi
 done > extract_jobs.txt

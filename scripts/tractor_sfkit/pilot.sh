@@ -9,7 +9,7 @@ PER_CHROM=${ARGS[0]:-2000}
 
 main() {
 cd $W/prep && python3 -I $REPO/scripts/tractor_prep.py pilot --list cv_list.txt --per-chrom $PER_CHROM \
-  --out pilot_ids.txt --ranges-out pilot_ranges.tsv && md5sum pilot_ids.txt
+  --out pilot_ids.txt --ranges-out pilot_ranges.tsv && chr_md5 pilot_ids.txt
 }
 
 main 2>&1 | tee $W/pilot.log
