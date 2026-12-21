@@ -13,11 +13,11 @@ as described, send us the error or the log.
 STEP F6. UPDATE SFGWAS (a minute)
 
 Block D now converts all chromosomes at once instead of one after another, which saves about
-8 hours. That needs sfgwas 7c88d45:
+8 hours. That needs sfgwas 127b2b9, which has this change (from 7c88d45) and these steps:
 
-    cd ~/sfgwas && git fetch origin && git checkout 7c88d45 && git log -1 --oneline
+    cd ~/sfgwas && git fetch origin && git checkout 127b2b9 && git log -1 --oneline
 
-It should print "7c88d45 Block D parallelized". The Docker image doesn't change.
+It should print "127b2b9 Steps updates". The Docker image doesn't change.
 
 
 STEP F7. DISK SPACE (minutes)
