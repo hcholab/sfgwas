@@ -196,12 +196,20 @@ STEP 17. THE PILOT STUDY ON SFKIT
 The study lead creates the pilot study (SF-GWAS-TRACTOR, on dev.yale.sfkit.org) and sends you
 the link, the Docker image to use and the run command. On the study page, as MVP's party:
 - NUM_INDS: 13312, from step 15.
-- NUM_CPUS: 8, the cores the full Block B leaves free (step F1). sfkit sets sfgwas's memory
-  target to 8 GB x NUM_CPUS, and the pilot needs about 15 GB.
+- NUM_CPUS: the study page doesn't let you set it, so leave it. You pass it to sfkit in a file
+  instead (below). Without that file sfkit uses 16.
 - PORTS: keep 3110/7320 or other ports below 32768, open between your VM and AoU's, as for the
   common-variant run.
 For the run itself:
 - Mount the data folder: -v ~/tractor_pilot/prep/data:/data
+- Set the thread count to 8, the cores the full Block B leaves free (step F1). sfkit then sets
+  sfgwas's memory target to 8 GB x 8 = 64 GB, and the pilot needs about 15 GB:
+      printf 'local_num_threads = 8\n' > ~/tractor_pilot/sfkit_local.toml
+      chmod 644 ~/tractor_pilot/sfkit_local.toml
+  Mount it with -v ~/tractor_pilot/sfkit_local.toml:/sfkit_local.toml:ro and add
+  --config_toml_path /sfkit_local.toml after the other sfkit arguments. The key must be
+  local_num_threads: sfkit takes from this file only keys of sfgwas's local config, and it
+  ignores NUM_CPUS there.
 - Use the image name we send (a sha256 digest), not the one the study page shows.
 - Pass -e SFKIT_API_URL=<the site's API URL> on the docker run line itself (sudo drops
   exported variables).

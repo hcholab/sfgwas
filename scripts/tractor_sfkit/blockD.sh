@@ -2,6 +2,8 @@
 # Block D (runbook section 7): the sfkit data folder $W/prep/data from shared_snps.txt and scales.tsv.
 # usage: bash blockD.sh <your settings.sh>     log: $W/blockD.log
 # Memory: each of the JOBS parallel jobs runs bcftools sort (up to 2 GB), then plink2 --memory 4000: allow JOBS x 4 GB.
+# The converter (step 10) also runs JOBS chromosomes at once, each under 1 GB plus one chromosome's variant IDs;
+# it prints a line per chromosome to $W/prep/convert.log as each one finishes.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 
@@ -42,7 +44,7 @@ python3 $REPO/scripts/computeGenoCounts.py data/geno/ch%d data/sample_keep.txt d
 ls -l data/all.gcount.transpose.bin
 # step 10: Tractor streams in sfkit's layout, data/tractor/anc{0.hapcount,0.dosage,1.dosage}.<block>.bin
 python3 -I $CONVERTER --tractor-prefix tractor_out/chr%d/r001 --geno-prefix data/geno/ch%d \
-  --data-path data --anc1-hapcount | tail -4
+  --data-path data --anc1-hapcount --jobs $JOBS | tee convert.log | tail -4
 # step 11: numbers for the study form, and fingerprints to compare with the other parties
 echo "NUM_INDS=$(wc -l < data/sample_keep.txt)  num_snps=$(wc -l < data/snp_ids.txt)" \
      " num_covs=$(awk '{print NF; exit}' data/cov.txt)  phenotypes=$(awk '{print NF; exit}' data/pheno.txt)"

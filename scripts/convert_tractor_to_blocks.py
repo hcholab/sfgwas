@@ -45,7 +45,9 @@ run never leaves a complete-looking set of files (old or new) behind.
 
 The conversion streams through the inputs and writes the outputs through memory maps,
 so memory stays bounded (about --buffer-mb plus one chromosome's variant IDs) however
-large the data. It needs only numpy, so it also runs inside the sfkit image:
+large the data. --jobs N converts N chromosomes at once, in separate processes, each
+with that much memory; the outputs are the same as with one. It needs only numpy, so it
+also runs inside the sfkit image:
 
     docker run --rm -v /path/to/data:/data -v /path/to/tractor:/tractor \\
         --entrypoint python ghcr.io/hcholab/sfkit \\
@@ -56,6 +58,7 @@ large the data. It needs only numpy, so it also runs inside the sfkit image:
 import argparse
 import gzip
 import math
+import multiprocessing
 import os
 import sys
 import time
@@ -408,7 +411,26 @@ def check_block(paths, num_rows, num_cols, anc1_hapcount_path, buffer_bytes):
     return {name: count for name, count in bad.items() if count}
 
 
-def convert_chromosome(block, size, args, keep, snp_ids):
+def snp_ids_offsets(path, sizes):
+    """byte offset in snp_ids.txt of each block's first ID (the end of the file for blocks past it)"""
+    offsets = []
+    with open(path, "rb") as f:
+        for size in sizes:
+            offsets.append(f.tell())
+            for _ in range(size):
+                if not f.readline():
+                    break
+    return offsets
+
+
+def read_snp_ids(path, offset, count):
+    """count IDs of snp_ids.txt from a byte offset; '' for lines past its end"""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return [f.readline().rstrip(b"\r\n").decode() for _ in range(count)]
+
+
+def convert_chromosome(block, size, args, keep, snp_ids_offset):
     chromosome = block + 1
     geno = args.geno_prefix % chromosome
     psam_ids, has_fid = read_psam(f"{geno}.psam")
@@ -416,8 +438,8 @@ def convert_chromosome(block, size, args, keep, snp_ids):
     variants, order = read_pvar(f"{geno}.pvar")
     if len(order) != size:
         raise ConversionError(f"{geno}.pvar has {len(order)} variants, but chrom_sizes.txt says {size} for chromosome {chromosome}")
-    if snp_ids is not None:
-        expected = [snp_ids.readline().rstrip("\r\n") for _ in range(size)]
+    if snp_ids_offset is not None:
+        expected = read_snp_ids(args.snp_ids, snp_ids_offset, size)
         for i, (vid, listed) in enumerate(zip(order, expected)):
             if vid.decode() != listed:
                 raise ConversionError(
@@ -458,6 +480,24 @@ def convert_chromosome(block, size, args, keep, snp_ids):
     return len(kept), results
 
 
+def convert_task(task):
+    """one chromosome in a worker process; errors come back as messages, not exceptions"""
+    block, size, args, keep, snp_ids_offset = task
+    try:
+        kept, results = convert_chromosome(block, size, args, keep, snp_ids_offset)
+    except (ConversionError, OSError) as e:
+        return block, size, None, None, str(e)
+    return block, size, kept, results, None
+
+
+def remove_partials(out_dir, num_blocks):
+    for block in range(num_blocks):
+        for stream in STREAMS + [CHECK_STREAM]:
+            path = os.path.join(out_dir, f"{stream}.{block}.bin.partial")
+            if os.path.exists(path):
+                os.remove(path)
+
+
 def summarize(block, size, num_kept, results):
     line = f"chromosome {block + 1} (block {block}): {size} variants x {num_kept} samples"
     if size == 0:
@@ -494,6 +534,9 @@ def parse_args(argv):
     parser.add_argument("--fill-missing-variants", action="store_true", help="fill .pvar variants absent from the Tractor files with missing calls instead of failing")
     parser.add_argument("--anc1-hapcount", action="store_true", help="also read anc1.hapcount and check that it is 2 - anc0.hapcount")
     parser.add_argument("--buffer-mb", type=int, default=256, help="memory for batching writes and checks (default 256)")
+    parser.add_argument(
+        "--jobs", type=int, default=1, help="chromosomes to convert at once, in separate processes (default 1)"
+    )
     args = parser.parse_args(argv)
 
     for name in ("tractor_prefix", "geno_prefix"):
@@ -509,6 +552,8 @@ def parse_args(argv):
             setattr(args, name, os.path.join(args.data_path, filename))
     if args.buffer_mb < 1:
         parser.error("--buffer-mb must be at least 1")
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
     return args
 
 
@@ -528,19 +573,38 @@ def main(argv=None):
             print(f"Replacing {len(stale)} existing files in {args.out_dir}")
             for path in stale:
                 os.remove(path)
-        snp_ids = open(args.snp_ids) if args.snp_ids and os.path.isfile(args.snp_ids) else None
-        if snp_ids is None:
+        if args.snp_ids and os.path.isfile(args.snp_ids):
+            offsets = snp_ids_offsets(args.snp_ids, chrom_sizes)
+        else:
+            offsets = [None] * len(chrom_sizes)
             print("No snp_ids.txt to check the .pvar files against")
         num_kept = set()
         start = time.time()
-        try:
+        jobs = min(args.jobs, len(chrom_sizes))
+        if jobs == 1:
             for block, size in enumerate(chrom_sizes):
-                kept, results = convert_chromosome(block, size, args, keep, snp_ids)
+                kept, results = convert_chromosome(block, size, args, keep, offsets[block])
                 num_kept.add(kept)
                 print(summarize(block, size, kept, results), flush=True)
-        finally:
-            if snp_ids is not None:
-                snp_ids.close()
+        else:
+            # largest chromosomes first, so that the last ones to start are short; each line is
+            # printed when its chromosome is done
+            tasks = sorted(
+                ((block, size, args, keep, offsets[block]) for block, size in enumerate(chrom_sizes)),
+                key=lambda task: -task[1],
+            )
+            pool = multiprocessing.Pool(jobs)
+            try:
+                for block, size, kept, results, error in pool.imap_unordered(convert_task, tasks):
+                    if error is not None:
+                        raise ConversionError(error)
+                    num_kept.add(kept)
+                    print(summarize(block, size, kept, results), flush=True)
+                pool.close()
+            finally:
+                pool.terminate()  # after an error: stop the chromosomes still running
+                pool.join()
+                remove_partials(args.out_dir, len(chrom_sizes))
         if len(num_kept) > 1:
             raise ConversionError(f"sample_keep.txt keeps different numbers of samples on different chromosomes: {sorted(num_kept)}")
         # sfgwas reads exactly NUM_INDS x chromosome size bytes per file
