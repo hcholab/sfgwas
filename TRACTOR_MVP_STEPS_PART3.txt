@@ -1,0 +1,113 @@
+Secure Tractor (SF-Tractor): MVP steps, part 3 (the full run)
+=============================================================
+
+This continues TRACTOR_MVP_STEPS_PART2.txt after step F5: the full sfkit data folder (Block D),
+then the full study. Block D needs the full shared_snps.txt, which AoU sends back once it has
+your covered.mvp.txt.gz. Steps F6 and F7 can run before that. Block D can run while the pilot
+study runs.
+
+As before, every script stops at its first problem; if one stops, or a check doesn't come out
+as described, send us the error or the log.
+
+
+STEP F6. UPDATE SFGWAS (a minute)
+
+Block D now converts all chromosomes at once instead of one after another, which saves about
+8 hours. That needs sfgwas 7c88d45:
+
+    cd ~/sfgwas && git fetch origin && git checkout 7c88d45 && git log -1 --oneline
+
+It should print "7c88d45 Block D parallelized". The Docker image doesn't change.
+
+
+STEP F7. DISK SPACE (minutes)
+
+In step F1, df showed 984G for /home/jupyter while lsblk showed its disk (sdb) at 2.4T: the
+disk was enlarged, but the filesystem on it wasn't. Block D needs about 850 GB free (step F8
+gives the exact figure), more than the 350 GB df showed. Grow the filesystem to the disk. It
+stays mounted, and nothing on it changes:
+
+    df -T ~ | tail -1
+
+If the second column says ext4:  sudo resize2fs /dev/sdb
+If it says xfs:                  sudo xfs_growfs /home/jupyter
+
+    df -h ~ | tail -1
+
+The size should now be about 2.4T. If neither command applies, or the size stays the same, ask
+Rodrigo before step F9.
+
+
+STEP F8. SHARED_SNPS.TXT FROM AOU
+
+AoU sends shared_snps.txt.gz (the SNPs both sites cover), with the md5 of shared_snps.txt and
+its line count. Copy it into ~/tractor_real/prep, then:
+
+    cd ~/tractor_real/prep && gunzip -k shared_snps.txt.gz
+    md5sum shared_snps.txt; wc -l < shared_snps.txt; head -2 shared_snps.txt
+
+The md5 and the line count must be the ones AoU sent, and the IDs start with chr. The line
+count is num_snps for the full study. Then check the disk against it:
+
+    M=$(wc -l < ~/tractor_real/prep/shared_snps.txt); echo "Block D needs about $(( M * (4 * 13312 + 21128 / 4) / 1000000000 + 60 )) GB free"; df -h ~ | tail -1
+
+If "Avail" is less than that, tell us before going on.
+
+
+STEP F9. FULL BLOCK D (2-3 hours)
+
+Block D runs JOBS chromosomes at once, each job needing up to 4 GB of RAM: 22 jobs, one per
+chromosome, need about 90 GB.
+
+    echo 'export JOBS=22' >> ~/tractor_real/settings.sh
+    (source ~/tractor_real/settings.sh; echo "JOBS=$JOBS TRACTOR_KEEP=$TRACTOR_KEEP")
+
+It should print JOBS=22 and the TRACTOR_KEEP file from step 10. Then, in tmux:
+
+    tmux new -s blockd
+    bash ~/sfgwas/scripts/tractor_sfkit/blockD.sh ~/tractor_real/settings.sh
+
+Detach with Ctrl-b then d; "tmux attach -t blockd" brings it back. The conversion at the end
+takes the longest. From another terminal, this shows each chromosome as it finishes (22 lines,
+then a "Wrote" line):
+
+    cat ~/tractor_real/prep/convert.log
+
+What Block D should show:
+- "the PGENs hold the M shared SNPs", M being the line count of step F8.
+- "TRACTOR_KEEP: 13312 of the 21128 PGEN samples kept".
+- The range check: only cov5 says CHECK ("constant in this party"), as in the pilot. If any
+  other line says CHECK, send us only its name and hint text.
+- At the end:
+      NUM_INDS=13312  num_snps=M  num_covs=15  phenotypes=5
+  then four md5 lines: shared_snps.txt, scales.tsv (60160bb98a86dd5ddd4a4e2089a2fb02),
+  data/chrom_sizes.txt and data/snp_ids.txt (with chrN names). All four must match AoU's,
+  which AoU sends.
+
+Send us those last five lines. The folder to register with sfkit is ~/tractor_real/prep/data.
+
+
+STEP F10. THE FULL STUDY ON SFKIT
+
+The study lead creates the full study, a new one rather than the pilot, and sends you the link.
+On its study page, as MVP's party: NUM_INDS 13312, and the same ports as for the pilot.
+Download this study's auth_key.txt into ~/tractor_real: each study has its own. Then, in tmux:
+
+    # This must print sha256:650179d0192b20c65edf1c010c4a0c7691ccca8b1703da63958f3248e94951c2
+    sudo docker pull ghcr.io/hcholab/sfkit:tractor | grep Digest
+
+    mkdir -p ~/tractor_real/sfkit && chmod 777 ~/tractor_real/sfkit
+    chmod 644 ~/tractor_real/auth_key.txt
+
+    sudo docker run --rm -it --platform linux/amd64 \
+      -e SFKIT_API_URL=https://sfkit-website-999848870545.us-central1.run.app/api \
+      -v ~/tractor_real/prep/data:/data \
+      -v ~/tractor_real/sfkit:/sfkit/.sfkit \
+      -v ~/tractor_real/auth_key.txt:/sfkit/auth_key.txt:ro \
+      ghcr.io/hcholab/sfkit:tractor all --data_path /data
+
+If the digest is different, don't start the run: tell us. There is no thread file this time:
+Block B is done, so sfkit's default of 16 threads is fine. As in the pilot, near the start it
+should print "SNP Hardy-Weinberg equilibrium filter disabled (disable_hwe)". The run takes
+about 10 hours. Keep the VM running until the study page says it has finished. The results
+and the log end up in ~/tractor_real/sfkit/out.
