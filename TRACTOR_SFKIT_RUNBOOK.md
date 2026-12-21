@@ -15,8 +15,10 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
   - Both data folders then went through sfkit's `register_data`, config writing and three-party run. The fingerprints matched, and the 7,992 valid SNPs matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
   - The placeholder alternative (appendix) passed scenario m of `scripts/run_tractor_scenarios.sh` and the same sfkit run.
 - Parties whose VCFs name chromosomes differently (2026-12-20): pilot, Blocks A–D and the intersection on two mock parties, 22 chromosomes, one with `chr1` in its VCFs and one with `1`. The candidate, pilot and shared-list md5s and all step 11 fingerprints matched. `snp_pos.txt` was the same file at both, because plink2 writes the PGEN's chromosome as `1` either way, the form sfgwas needs. Before this change the same two parties' intersection was empty.
+- The full run's protocol shape (2026-12-20, sfgwas 8572b8c): scenario o of `scripts/run_tractor_scenarios.sh`, PGEN inputs prepared as an sfkit party does, QC skipped, 22 blocks, 3 phenotypes, and 22,000 SNPs in 3 chunks (`tractor_chunk_snps` = 8192, so each chunk spans several blocks). It matched the plaintext oracle and the notebook: 0 validity mismatches, max |Δbeta|/SE 3.7e-5.
 - The block scripts of `scripts/tractor_sfkit/` (2026-12-16) replaced the inline blocks unchanged, apart from the wrappers that read the settings and write the logs. On the same mock parties as the `gkeep.txt` rehearsal below, Blocks A–D and the intersection gave byte-identical outputs: the same fingerprints, and data files equal apart from bcftools header lines naming paths and dates. A rerun of one chromosome (`blockB.sh <settings> 21`) and the pilot path also ran.
 - Candidates filtered by the common-variant run's `gkeep.txt`, with `skip_qc` true (2026-12-15): Blocks A–D on the same mock parties with a mock `gkeep.txt`, then sfkit's `register_data`, config writing and three-party run. Step 0 kept exactly the IDs marked 1, with the same md5 at both parties, and stopped on a `gkeep.txt` of the wrong length or with other values. The study skipped QC, all 7,808 shared SNPs came back, and the 6,852 valid ones matched a pooled plaintext fit: |Δbeta|/SE ≤ 2.2e-4, |ΔSE|/SE ≤ 1.9e-5.
+- QC without the HWE test (2026-12-21, `disable_hwe`, not yet committed): scenarios g, j and k of `scripts/run_tractor_scenarios.sh`, with `disable_hwe = true` added to their configs, matched the plaintext oracle and the notebook. All three run QC, and k prepares PGEN inputs as an sfkit party does. Their logs show the HWE step skipped. This hasn't been run through sfkit yet; the pilot will be the first time.
 
 **Not rehearsed:**
 - The Docker image.
@@ -31,6 +33,7 @@ Sections 2–5 and 7 are for whoever prepares one data party's inputs; each part
 State on 2026-12-14:
 - **sfgwas:** branch `tractor-fixes` on GitHub; a7d7f53 has `tractor_extract_regions.sh -k` with multiallelic splitting. The list flow below also needs `tractor_prep.py table --qpc`, `shared-vcf` and `pilot`, which are in e11a26d (2026-12-15). Every party checks out the same commit, at or after e11a26d; the study lead says which. The block scripts in `scripts/tractor_sfkit/` (section 4) came after 852beb7, on 2026-12-16: the commit must include them.
 - **Image:** `ghcr.io/hcholab/sfkit@sha256:39947749a9ee6d776672443dd5707e7ab25a60872f9fed18c4f5cab394068116`, built from sfkit `tractor` (7b90550, which pins sfgwas 7a5649c). Use the digest: the `:tractor` tag is rebuilt on every push to that branch.
+- **QC switch (2026-12-21, not yet committed):** section 1 item 3 needs an image whose sfgwas has `disable_hwe`. The image above (sfgwas 7a5649c) doesn't: with it, QC runs the HWE test with the website's `hwe_ub`. Check at the start of the run that each data party's output shows "SNP Hardy-Weinberg equilibrium filter disabled (disable_hwe)" right after "Number of SNPs remaining after MAF filter". sfkit echoes sfgwas's log to the `docker run` terminal and keeps it as `stdout_party<N>.txt` in its output folder.
 - **Every party, CP0 included, must run the same image**, because the Tractor branch changed the CKKS key setup. CP0 takes the website's image, `:tractor`, so nobody pushes to sfkit `tractor` while the study runs.
 - **Website:** dev.yale.sfkit.org. Its `SFKIT_CLI_IMAGE` is `:tractor`, set by hand; a push to `dev-yale` resets it to `:dev`. The site's instructions show other images and `install.sh` (the latest release, without Tractor), so participants use the digest above.
 - **Demo:** the SF-Tractor demo study passed on 2026-12-14.
@@ -62,7 +65,13 @@ Write these down and give every party the same copy:
      - MVP sends its list to AoU. AoU intersects it with its own and sends the result back as `shared_snps.txt`, with its md5.
      - The intersection shows MVP which of its SNPs AoU lacks. Nothing else derived from AoU's data leaves the workbench: only "md5 matches" and the OK/CHECK verdicts.
    - **Block D** builds every party's data on exactly `shared_snps.txt`. It stops if a party's Tractor files lack one of those SNPs.
-   - **No QC in this study** (`skip_qc` true): the candidates already passed the common-variant run's pooled QC (MAF, missingness, HWE), and the study tests every SNP of `shared_snps.txt`. Tractor's own filters still mark a SNP invalid when an ancestry's count is below `tractor_count_threshold` or the det check fails.
+   - **QC in this study, without the HWE test** (decided 2026-12-21; this replaces the 2026-12-15 plan of `skip_qc` true). The candidates passed the common-variant run's pooled QC, but this study's samples are a different set (only those in `TRACTOR_KEEP`), so the study reruns pooled SNP QC on them:
+     - **Filters:** missingness at most `gmiss` = 0.1 and MAF at least `maf_lb` = 0.01, from the genotype counts that Block D computes on `sample_keep.txt`.
+     - **No HWE test:** HWE doesn't hold in admixed samples, where SNPs whose frequencies differ between ancestries deviate from it. sfgwas's `disable_hwe` switch skips it. `config/tractor/configGlobal.toml` sets it to true, sfkit leaves that setting as it is, and the website's `hwe_ub` field is then ignored. The image must include the switch (section 0).
+     - **No sample filter:** sfgwas has none for PGEN inputs with precomputed counts.
+     - **Results:** SNPs that QC removes have no result row. As in the common-variant run, each SNP's pass/fail is revealed to every party.
+     - **Cost:** about 10–20 min at ~13M SNPs, against a secure run of ~9–11 h. In a benchmark (2026-12-21: 100k SNPs, 2 × 1,000 samples, 4 threads, all parties on one machine), QC took 3 s and sent 78 MB each way without HWE, and 35 s and 1.02 GB with it.
+     - Tractor's own filters still mark a SNP invalid when an ancestry's count is below `tractor_count_threshold` or the det check fails.
 4. **Phenotypes and covariates.**
    - Every party uses the same columns, in the same order, with the same definitions and units.
    - No column may be constant across all parties, and do not add an intercept column (sfkit adds one).
@@ -74,7 +83,7 @@ Write these down and give every party the same copy:
    - Scaling only changes the units: SNP betas and SEs come out multiplied by the phenotype's factor.
 6. **Global ancestry adjustment.** PCs must mean the same thing in every party.
    - **This study** uses the 10 PCs of the common-variant SF-GWAS run. Its secure PCA ran on the pooled samples, so the PCs are comparable across parties. Each party has its own samples' PCs in that run's `Qpc.txt`. Block A appends them to the covariates (`table --qpc`), and `num_pcs_to_remove` = 0.
-   - **No scaling:** in the scaling test, unit-norm PCs and PCs × √N gave the same accuracy.
+   - **Scaling:** in the scaling test, unit-norm PCs (entries ~0.005) and PCs × √N (SD ~1) gave the same accuracy. This study's `Qpc.txt` turned out larger than both (AoU pilot Block D, 2026-12-20: every PC failed the covariate check, with 99th percentiles in the tens to hundreds), so `scales.tsv` multiplies the PCs by 0.01, a power of ten for the joint PCA's output scale, the same at every party.
    - **Format:** `Qpc.txt` has one comma-separated row per PC and one column per sample of that run, in its `pheno.txt`/`cov.txt` row order. So Block A must get the same `.psam`, `sample_keep.txt`, `pheno.txt` and `cov.txt` that the run used. `table --qpc` stops if the counts differ, e.g. when that run's QC dropped samples.
    - **Other options:**
      - Secure PCA inside this study (`num_pcs_to_remove` > 0). It costs a ~16 GB cache per party and hours of run time, and Tractor + PCA is tested only on synthetic data.
@@ -86,7 +95,12 @@ Write these down and give every party the same copy:
    | `num_snps` | lines of `shared_snps.txt` (step 11 prints it) |
    | `num_covs` | columns of `cov.txt`, PCs included (5 + 10 = 15 here: four covariates, the cohort indicator, then the PCs) |
    | `num_pcs_to_remove` | 0 (item 6) |
-   | `skip_qc` | true (item 3); the other QC fields are then unused |
+   | `skip_qc` | false, the website's default: leave "Skip Quality Control" unticked (item 3) |
+   | `use_cached_qc` | false (the default) |
+   | `gmiss` | 0.1 (the default) |
+   | `maf_lb` | 0.01 (the default) |
+   | `hwe_ub` | ignored: the image's `disable_hwe` skips the HWE test |
+   | `imiss_ub`, `het_lb`, `het_ub`, `snp_dist_thres` | unused (no sample filter with PGEN inputs, and no PCA) |
    | `tractor_count_threshold` | 20 |
    | `tractor_det_tol` | 1e-6 |
    | `tractor_ancestry_labels` | `AFR,nonAFR` |
@@ -118,8 +132,8 @@ Time, at AoU scale (rough):
   - A synthetic test on 2026-12-16, on the same server, measured about 4× more: 0.11 s per variant at 10k samples and 0.43 s at 23k. Time the pilot's Block B on your own VM (its log has each chromosome's SNP count) before sizing the full run.
   - The AoU pilot (2026-12-18, real data, 23,018 samples, one window per chromosome) took 14–17 min per ~2,000 SNPs: 0.42–0.51 s per SNP. At ~13M SNPs that is ~1,600 job-hours.
   - With one window per chromosome, chr1 (about 8% of the SNPs) alone takes ~5 days on one core. Windows spread the work over every core (section 5, Block B).
-  - The AoU pilot in 100 kb windows, 64 processes at once on 64 vCPUs, took 690 s: about 0.65–0.7 s per SNP per process, as hyperthreaded vCPUs share cores. That is still ~2× the throughput of 22 processes. At ~13M SNPs: ~40 h, with chr1 ~12 h at `WJOBS=16`.
-- **Step 10, converter:** about 2 h. Measured: 3,000 SNPs × 23,018 samples × 3 streams in 2.7 s, 0.9 GB RAM.
+  - The AoU pilot in 100 kb windows, 64 processes at once on 64 vCPUs, took 690 s: about 0.65–0.7 s per SNP per process, as hyperthreaded vCPUs share cores. That is still ~2× the throughput of 22 processes. At ~13M SNPs: ~40 h, with chr1 ~12 h at `WJOBS=16`. The full AoU run (2026-12-20, `JOBS=4 WINDOW=1000000 WJOBS=16`) took 39 h and about 260 GB of disk.
+- **Step 10, converter:** single-threaded, one chromosome after another. Measured: 3,000 SNPs × 23,018 samples × 3 streams in 2.7 s, 0.9 GB RAM, on the lab server. The AoU pilot's Block D (2026-12-20, 43,580 SNPs, four files read with `--anc1-hapcount`) took 98.7 s, 2.3 ms per SNP: about 8 h at 13M SNPs, the longest step of Block D.
 - **Secure run:** about 8–9 h by linear extrapolation from chr22. Memory: see the note at the end of section 7.
 
 Memory, per party (measured 2026-12-16 on synthetic data with 23,018 samples and chr1's share of the list, 1.2M IDs):
@@ -232,7 +246,7 @@ bash ~/sfgwas/scripts/tractor_sfkit/intersect.sh ~/tractor_real/settings.sh cove
 ```
 AoU sends `shared_snps.txt` and its md5 back to MVP. MVP copies it into `$W/prep` and checks the md5.
 
-Both parties must hold the same `scales.tsv`. This study's proposed one covers LDL, HDL, total cholesterol, ln(TG) and non-HDL in mg/dL, then age and age², with md5 `0df2cff249c7474eebb8875c254bd0ee`.
+Both parties must hold the same `scales.tsv`. This study's covers LDL, HDL, total cholesterol, ln(TG) and non-HDL in mg/dL, age and age², and the 10 PCs (`cov6`..`cov15`, factor 0.01), with md5 `60160bb98a86dd5ddd4a4e2089a2fb02`.
 
 `scales.tsv` is a tab-separated file. Its rows name columns of the step-3 table (`pheno1`…, `cov1`…, by position in `pheno.txt`/`cov.txt`), and the scaled value is (value − shift) × factor. Columns it doesn't list, such as the PCs, stay as they are. Block D applies it with `tractor_prep.py scale`, which also prints the range check. For example:
 ```
@@ -282,7 +296,7 @@ Before registering:
 - `beta/se/pval_AFR` and `beta/se/pval_nonAFR`;
 - `valid`.
 
-Statistics are NaN where `valid` is false, which happens when a SNP fails the count-20 or det filter. With `skip_qc`, every shared SNP has a row. Divide betas and SEs by the phenotype's factor to get original units; t and p don't change. The raw sfgwas outputs (`tractor_<k>.txt`, `tractor_snp_index.txt`) stay next to it. On AoU, the rule against reporting counts below 20 applies to anything exported.
+Statistics are NaN where `valid` is false, which happens when a SNP fails the count-20 or det filter. SNPs that QC removed have no row, so each phenotype has fewer rows than `shared_snps.txt` has SNPs; the log line "Total # SNPs after QC filters" gives the count. Divide betas and SEs by the phenotype's factor to get original units; t and p don't change. The raw sfgwas outputs (`tractor_<k>.txt`, `tractor_snp_index.txt`) stay next to it. On AoU, the rule against reporting counts below 20 applies to anything exported.
 
 **Memory of the secure run** (measured on synthetic data, 5 phenotypes, 14 covariates):
 - **Data party:** peak RSS was 13–13.6 GB at 99k SNPs and 15.3–16.5 GB at 198k. Making all 198k SNPs one block raised it to 19–22 GB.
@@ -318,7 +332,7 @@ The sfkit helper scripts need all 22 chromosomes, so a pilot must take a slice o
 - **Multiallelic records.** In a whole-cohort VCF many listed SNPs sit in multiallelic records, so `-k` splits them (`bcftools norm -m-any`) before matching IDs.
 - **`-T`, not `-R`.** With `-k`, the extraction streams through the chromosome and keeps the listed positions (`bcftools view -T`). Jumping to each position through the index (`-R`) was far slower on a dense VCF, because a tabix index resolves only 16 kb, which is thousands of records there.
 - **SNP order.** The split records come in each VCF's ALT order, so two parties can list the SNPs at one position differently. `shared-vcf` sorts them by position, REF and ALT, and checks the result.
-- **Placeholders (not used in this study).** A party that may not send back the intersection can instead keep the other party's whole list: `shared-vcf --placeholders` turns the SNPs it lacks into all-missing records, the converter then needs `--fill-missing-variants`, and QC removes those SNPs as long as `gmiss` is below that party's share of the samples. It needs QC on, so it doesn't fit this study's `skip_qc`. Scenario m of `scripts/run_tractor_scenarios.sh` tests this. It reveals the same thing as the intersection, through the revealed QC filter and the results.
+- **Placeholders (not used in this study).** A party that may not send back the intersection can instead keep the other party's whole list: `shared-vcf --placeholders` turns the SNPs it lacks into all-missing records, the converter then needs `--fill-missing-variants`, and QC removes those SNPs as long as `gmiss` is below that party's share of the samples. It needs QC on, as this study now has it, with `gmiss` (0.1) below the lacking party's share of the samples. Scenario m of `scripts/run_tractor_scenarios.sh` tests this. It reveals the same thing as the intersection, through the revealed QC filter and the results.
 - **Scripts can't see aliases.** The chr22 test first failed with `bcftools: command not found` inside the script, because an alias isn't visible to scripts.
 - **Input scale** (all measured with real AoU data or synthetic admixed data):
   - Raw covariates (age, BMI) gave |Δbeta|/SE up to 0.09; constant-scaled covariates fixed most of it.

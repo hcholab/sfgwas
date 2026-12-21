@@ -90,6 +90,11 @@ type Config struct {
 	HweUB        float64 `toml:"hwe_ub"`
 	SnpDistThres int     `toml:"snp_dist_thres"`
 
+	// disable_hwe: QC skips the Hardy-Weinberg equilibrium filter (hwe_ub is then unused)
+	// and keeps the missingness and MAF filters. For admixed cohorts (Tractor), where
+	// deviations from HWE are expected.
+	DisableHWE bool `toml:"disable_hwe"`
+
 	BindingIP string `toml:"binding_ipaddr"`
 	Servers   map[string]mpc.Server
 

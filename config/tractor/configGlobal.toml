@@ -37,6 +37,9 @@ het_ub = 1.0
 gmiss = 1.0
 maf_lb = 0.0
 hwe_ub = 1e9
+# HWE doesn't hold in admixed cohorts: with QC on, keep only the missingness and MAF filters.
+# sfkit leaves this key as the template sets it.
+disable_hwe = true
 snp_dist_thres = 1
 
 ## PCA parameters -- skipped

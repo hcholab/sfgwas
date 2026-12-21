@@ -1,0 +1,220 @@
+Secure Tractor (SF-Tractor): MVP steps, part 2
+==============================================
+
+This continues TRACTOR_MVP_PILOT_STEPS.txt. There are two tracks, and they can run side by side:
+
+  FULL RUN (steps F1-F5): tract extraction of every candidate SNP. It takes a day or more,
+  so start it first, tonight. Nothing in it waits for AoU.
+
+  PILOT (steps 12-17): the sfkit data folder for the pilot, then the pilot study. Steps 12
+  and 13 can run now; step 14 waits for shared_snps.txt from AoU.
+
+Keep using sfgwas 8572b8c (no update needed). The study now runs quality control (step 17),
+but that change is in the Docker image we send, not in the prep scripts. As before, every
+script stops at its first problem; if one stops, or a check doesn't come out as described,
+send us the error or the log.
+
+
+FULL RUN
+--------
+
+STEP F1. MACHINE AND SETTINGS (a minute)
+
+    nproc; free -g | head -2; df -h ~ | tail -1
+    grep -E '^export (TRACTOR_KEEP|PILOT)' ~/tractor_real/settings.sh
+
+Send us what the first line prints (four lines). What it needs to show:
+- Disk: Block B needs about 250 GB. Block D (later) needs about 700 GB more, so about 1 TB
+  free in all. If you have less than 300 GB free, tell us before going on.
+- RAM: Block B needs under 0.5 GB per process.
+- The grep must show only the TRACTOR_KEEP line from step 10, not PILOT.
+
+Then set Block B to use all cores but 8, which stay free for the pilot. The line below writes
+the numbers for your machine into the settings file (with fewer than 12 cores it uses 4):
+
+    n=$(nproc); echo "export JOBS=4 WINDOW=1000000 WJOBS=$(( n >= 12 ? (n - 8) / 4 : 1 ))" >> ~/tractor_real/settings.sh
+    (source ~/tractor_real/settings.sh; echo "W=$W LIST=$LIST JOBS=$JOBS WINDOW=$WINDOW WJOBS=$WJOBS")
+
+It should print W=.../tractor_real, LIST=.../tractor_real/prep/cv_list.txt, JOBS=4,
+WINDOW=1000000 and your WJOBS. Block B then runs 4 chromosomes at a time, each cut into 1 Mb
+windows, WJOBS windows at a time: 4 x WJOBS processes. Rough time: 1,900 / (4 x WJOBS) hours,
+e.g. about 34 hours with 64 cores. AoU's took 39 hours on 64 cores.
+
+
+STEP F2. FULL BLOCK A (minutes)
+
+    tmux new -s full
+    bash ~/sfgwas/scripts/tractor_sfkit/blockA.sh ~/tractor_real/settings.sh
+
+The output must be the same as the pilot's step 6, with the same md5:
+
+    76da20daa2673e9f89e07fd9b0848b66  cv_list.txt (with chrN names, to compare across parties)
+
+
+STEP F3. FULL BLOCK B (a day or more)
+
+In the same tmux session:
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh
+
+Detach with Ctrl-b then d; "tmux attach -t full" brings it back. Keep the VM running until it
+finishes: stopping the VM stops the jobs. Each chromosome prints two lines when its windows are
+extracted and merged.
+
+Progress, from another terminal (about 2,900 windows in all):
+
+    echo "chromosomes done: $(grep -c ' listed IDs on .* kept' ~/tractor_real/blockB.log)/22; windows finished in the running ones: $(cat ~/tractor_real/prep/tractor_out/chr*/win/windows.unsorted 2>/dev/null | wc -l)"
+
+If a chromosome fails, send us its log (~/tractor_real/prep/tractor_out/chrN.log), move its
+folder ~/tractor_real/prep/tractor_out/chrN aside, and rerun only that chromosome:
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockB.sh ~/tractor_real/settings.sh N
+
+
+STEP F4. CHECK THAT BLOCK B IS COMPLETE (seconds)
+
+When Block B has finished:
+
+    (cd ~/tractor_real/prep && awk -F: 'length($3)==1 && length($4)==1 {sub(/^chr/, "", $1); n[$1]++} END {for (c in n) print c, n[c]}' cv_list.txt > list_snps.txt
+    n=0; for c in $(seq 1 22); do d=tractor_out/chr$c; bad=
+      for f in r001.anc{0,1}.{hapcount,dosage}.txt.gz vcf/r001.vcf.gz; do [ -s $d/$f ] || bad="$bad [no $f]"; done
+      grep -qs "windows with SNPs merged" $d.log || bad="$bad [not merged]"
+      kept=$(sed -nE 's/^([0-9]+) of the [0-9]+ listed IDs on .*/\1/p' $d.log 2>/dev/null); want=$(awk -v c=$c '$1 == c {print $2}' list_snps.txt)
+      [ -n "$want" ] && [ $((100 * ${kept:-0})) -ge $((95 * want)) ] || bad="$bad [under 95% of the listed SNPs kept]"
+      [ -z "$bad" ] && n=$((n+1)) || echo "chr$c:$bad"; done
+    echo "$n of 22 chromosomes OK; hours: $(( ($(stat -c %Y $(ls -t tractor_out/chr*.log | head -1)) - $(stat -c %Y extract_jobs.txt)) / 3600 ))"; pgrep -fc extract_tracts.py; df -h ~ | tail -1)
+
+It should print "22 of 22 chromosomes OK" with no "chrN:" lines above it, then 0 (no
+extraction still running), then the free disk. If a chromosome is listed, send us the output
+before rerunning anything.
+
+
+STEP F5. FULL BLOCK C (up to an hour)
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockC.sh ~/tractor_real/settings.sh
+    head -2 ~/tractor_real/prep/covered.mvp.txt
+    gzip -k ~/tractor_real/prep/covered.mvp.txt
+
+"not in the candidate list (must be 0)" must say 0, and the IDs must start with chr. Send AoU
+~/tractor_real/prep/covered.mvp.txt.gz (it holds only variant IDs) and the md5 that Block C
+printed. AoU sends back the full shared_snps.txt; the full Block D comes with separate
+instructions.
+
+
+PILOT
+-----
+
+STEP 12. CHECK THE COLUMN ORDER (seconds)
+
+scales.tsv (step 13) names columns by position, so a different column order would scale the
+wrong trait without any error. This prints only OK or CHECK, none of your values:
+
+    python3 -I - ~/tractor_pilot/prep/pheno_cov.tsv <<'EOF'
+import sys
+import numpy as np, pandas as pd
+t = pd.read_csv(sys.argv[1], sep="\t")
+p = {i: t[f"pheno{i}"] for i in range(1, 6)}; c = {i: t[f"cov{i}"] for i in range(1, 6)}
+def say(ok, what): print("OK   " if ok else "CHECK", what)
+def med(x, lo, hi): return lo <= x.median() <= hi
+say(((p[3] - p[2] - p[5]).abs() < 1).mean() > .95, "pheno5 = pheno3 - pheno2 (nonHDL = TotChol - HDL)")
+say(med(p[4], 3.5, 6), "pheno4 is in the range of ln(triglycerides in mg/dL)")
+say(np.corrcoef(p[1], p[3] - p[2] - np.exp(p[4].clip(upper=8)) / 5)[0, 1] > .8, "pheno1 follows TotChol - HDL - TG/5 (LDL)")
+say(med(p[1], 60, 180) and med(p[2], 25, 90) and med(p[3], 120, 260), "pheno1-3 are in mg/dL")
+say(c[1].between(15, 125).mean() > .99, "cov1 is in the range of an age in years")
+say(((c[4] - c[1] ** 2).abs() <= .02 * c[1] ** 2 + 1).mean() > .99, "cov4 = cov1 squared (age squared)")
+say(c[2].isin([0, 1]).all() and c[3].isin([0, 1]).all(), "cov2 and cov3 hold only 0 and 1")
+say(c[5].nunique() == 1, "cov5 is constant here (cohort indicator)")
+EOF
+
+All 8 lines must say OK, as they do at AoU. If one says CHECK, send us the output and stop.
+
+
+STEP 13. SCALES.TSV (seconds)
+
+The scaling constants, the same file at both sites. They come from public reference values for
+each trait (mg/dL), and for age and age squared, never from either site's data. The 10 PCs
+(cov6-cov15) are multiplied by 0.01: the common-variant run's Qpc.txt values are larger than
+the range the protocol was tested with. If you already ran this step, run it again:
+
+    mkdir -p ~/tractor_real/prep
+    printf 'column\tshift\tfactor\npheno1\t110\t2\npheno2\t50\t5\npheno3\t190\t2\npheno4\t4.7\t100\npheno5\t140\t2\ncov1\t50\t0.05\ncov4\t2500\t0.0005\ncov6\t0\t0.01\ncov7\t0\t0.01\ncov8\t0\t0.01\ncov9\t0\t0.01\ncov10\t0\t0.01\ncov11\t0\t0.01\ncov12\t0\t0.01\ncov13\t0\t0.01\ncov14\t0\t0.01\ncov15\t0\t0.01\n' | tee ~/tractor_pilot/prep/scales.tsv > ~/tractor_real/prep/scales.tsv
+    md5sum ~/tractor_pilot/prep/scales.tsv ~/tractor_real/prep/scales.tsv
+
+Both md5s must be 60160bb98a86dd5ddd4a4e2089a2fb02.
+
+
+STEP 14. SHARED_SNPS.TXT FROM AOU
+
+AoU sends shared_snps.txt (the 43,580 pilot SNPs both sites cover). Copy it into
+~/tractor_pilot/prep, then:
+
+    md5sum ~/tractor_pilot/prep/shared_snps.txt
+    head -2 ~/tractor_pilot/prep/shared_snps.txt
+
+The md5 must be 7b7da4f31e6107f4c1473dd6587544c7, and the IDs start with chr. Block D translates them to your
+VCFs' naming itself.
+
+
+STEP 15. PILOT BLOCK D: THE SFKIT DATA FOLDER (minutes)
+
+Block D runs JOBS jobs at once, each needing up to 4 GB of RAM. Check your pilot JOBS against
+the "available" column of free -g:
+
+    (source ~/tractor_pilot/settings.sh; echo "JOBS=$JOBS needs $((JOBS * 4)) GB"); free -g | head -2
+
+If that is more than is available, lower it for the pilot (e.g. to 8):
+echo 'export JOBS=8' >> ~/tractor_pilot/settings.sh. Then, in tmux:
+
+    bash ~/sfgwas/scripts/tractor_sfkit/blockD.sh ~/tractor_pilot/settings.sh
+
+What it should show:
+- "the PGENs hold the 43580 shared SNPs".
+- "TRACTOR_KEEP: 13312 of the 21128 PGEN samples kept" (your step 10 list).
+- A range check of every phenotype and covariate. Its numbers describe your data: don't send
+  them. cov5 will say CHECK ("constant in this party"), which is expected, because it is the
+  cohort indicator. If any other line says CHECK, send us only its name and hint text.
+- At the end:
+      NUM_INDS=13312  num_snps=43580  num_covs=15  phenotypes=5
+  then four md5 lines, which must be exactly AoU's:
+      7b7da4f31e6107f4c1473dd6587544c7  shared_snps.txt
+      60160bb98a86dd5ddd4a4e2089a2fb02  scales.tsv
+      5dee4198ed257de7c0500227b94a4f49  data/chrom_sizes.txt
+      651aaffd99f734627b6a1b4ac726e2e3  data/snp_ids.txt (with chrN names, to compare across parties)
+
+The folder to register with sfkit is ~/tractor_pilot/prep/data.
+
+
+STEP 16. WHAT TO SEND BACK
+
+1. The 8 lines of step 12 (or say "8 OK").
+2. Step 15's last five lines (the NUM_INDS line and the four md5 lines).
+3. The names of any range-check lines other than cov5 that said CHECK, with their hints.
+
+
+STEP 17. THE PILOT STUDY ON SFKIT
+
+The study lead creates the pilot study (SF-GWAS-TRACTOR, on dev.yale.sfkit.org) and sends you
+the link, the Docker image to use and the run command. On the study page, as MVP's party:
+- NUM_INDS: 13312, from step 15.
+- NUM_CPUS: 8, the cores the full Block B leaves free (step F1). sfkit sets sfgwas's memory
+  target to 8 GB x NUM_CPUS, and the pilot needs about 15 GB.
+- PORTS: keep 3110/7320 or other ports below 32768, open between your VM and AoU's, as for the
+  common-variant run.
+For the run itself:
+- Mount the data folder: -v ~/tractor_pilot/prep/data:/data
+- Use the image name we send (a sha256 digest), not the one the study page shows.
+- Pass -e SFKIT_API_URL=<the site's API URL> on the docker run line itself (sudo drops
+  exported variables).
+- If you mount a host folder at /sfkit/.sfkit to keep the outputs, chmod 777 it first: the
+  container's user isn't you.
+
+Quality control: the study lead sets it on the study page, so there is nothing to do on your
+side. Before the association test, the study removes SNPs with more than 10% missing calls or
+a minor allele frequency below 1%, both computed over both sites' samples together (your
+TRACTOR_KEEP samples only). It does not run the Hardy-Weinberg test, which doesn't hold in
+admixed samples. So the results have fewer rows than the 43,580 shared SNPs.
+Near the start of the run, the output should show this line right after "Number of SNPs
+remaining after MAF filter":
+    SNP Hardy-Weinberg equilibrium filter disabled (disable_hwe)
+If it shows "Computing SNP Hardy-Weinberg equilibrium filter" instead, the image is the wrong
+one: tell us.

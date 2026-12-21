@@ -20,7 +20,7 @@ described, send us the error or the log before going on.
 The reasons behind each step are in TRACTOR_SFKIT_RUNBOOK.md in the sfgwas checkout
 (sections 3-8). The commands are for bash.
 
-sfgwas commit to use:  <COMMIT>
+sfgwas commit to use:  8572b8c
 
 
 STEP 1. THE MACHINE
@@ -38,11 +38,11 @@ STEP 1. THE MACHINE
 STEP 2. CODE
 
     cd ~ && git clone https://github.com/hcholab/sfgwas.git
-    cd ~/sfgwas && git checkout <COMMIT> && git log -1 --oneline
+    cd ~/sfgwas && git checkout 8572b8c && git log -1 --oneline
     cd ~ && git clone https://github.com/Atkinson-Lab/Tractor.git
     cd ~/Tractor && git checkout 2860728 && ls scripts/extract_tracts.py
 
-If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout <COMMIT>"
+If you already have ~/sfgwas, run "cd ~/sfgwas && git fetch origin && git checkout 8572b8c"
 instead of the first line. git will say "detached HEAD": that is expected.
 
 Tractor 2860728 is the version AoU uses.

@@ -248,6 +248,11 @@ func (qc *QC) SNPFilterWithPrecomputedStats(ac, gc [][]uint32, miss []uint32, us
 	}
 	log.LLvl1(time.Now().Format(time.RFC3339), "Number of SNPs remaining after MAF filter:", numSnpKeep)
 
+	if qc.general.config.DisableHWE {
+		log.LLvl1(time.Now().Format(time.RFC3339), "SNP Hardy-Weinberg equilibrium filter disabled (disable_hwe)")
+		return jkeep
+	}
+
 	log.LLvl1(time.Now().Format(time.RFC3339), "Computing SNP Hardy-Weinberg equilibrium filter")
 
 	/* Hardy-Weinberg equlibrium (over control cohort only) */
@@ -518,6 +523,18 @@ func (qc *QC) SNPMAFAndHWEFilters() []bool {
 			writeFilterToFile(qc.general.CachePath("gkeep_maf_only.txt"), tmp, false)
 			log.LLvl1(time.Now().Format(time.RFC3339), "SNP miss filter wrote to cache:", qc.general.CachePath("gkeep_maf_only.txt"))
 		}
+	}
+
+	if qc.general.config.DisableHWE {
+		log.LLvl1(time.Now().Format(time.RFC3339), "SNP Hardy-Weinberg equilibrium filter disabled (disable_hwe)")
+		snpFilt := mpcPar.RevealSymVec(mafFilt)
+		jkeep := make([]bool, len(snpFilt))
+		if pid > 0 {
+			for i := range jkeep {
+				jkeep[i] = snpFilt[i].Uint64() != 0
+			}
+		}
+		return jkeep
 	}
 
 	/* Hardy-Weinberg equlibrium (over control cohort only) */

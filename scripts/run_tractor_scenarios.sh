@@ -44,6 +44,10 @@
 #      tractor_chunk_snps = 8192 (one ciphertext), so ~29k kept SNPs run as 3 full chunks
 #      and a partial one, each spanning 2-3 blocks; count threshold 30 so that some SNPs in
 #      every chunk fail the prefilter   30 / 1e-6
+#   o  the real SF-Tractor run's shape: pgen inputs prepared as in k, QC skipped, n=1,000,
+#      22,000 SNPs in 22 blocks of 1,000, 3 phenotypes, tractor_chunk_snps = 8192, so the
+#      PGEN-read SNPs run as 2 full chunks and a partial one, each spanning 6-9 blocks
+#      20 / 1e-6
 #
 # Each scenario directory holds fixture/, config/tractor/, a scripts symlink (QC/PCA
 # shell out to scripts/ relative to the working directory), party logs, oracle.log and
@@ -69,7 +73,7 @@ while getopts "o:b:p:j:h" opt; do
 done
 shift $((OPTIND - 1))
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l m n)
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(a b c d e f g h i j k l m n o)
 
 mkdir -p "$OUTROOT"
 OUTROOT=$(cd "$OUTROOT" && pwd)
@@ -95,6 +99,7 @@ spec() {
     k) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
     l) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|2" ;;
     m) echo "-n1 500 -n2 500 -m 66 -nblocks 22 -missing 0.005 -bad-snps 0.1 -rare 0.15 -pgen-inputs|5|1e-9|pgen|0" ;;
+    o) echo "-n1 500 -n2 500 -m 22000 -nblocks 22 -npheno 3 -missing 0.005 -rare 0.15 -pgen-inputs|20|1e-6|pgen-noqc|0|8192" ;;
     n) echo "-n1 500 -n2 500 -m 40000 -nblocks 9 -npheno 3 -missing 0.005 -bad-inds 0.05 -bad-snps 0.1 -rare 0.15|30|1e-6|blocks|0|8192|[0, 1, 2, 3, 5, 6, 7, 8]" ;;
     *) return 1 ;;
   esac
@@ -110,6 +115,7 @@ write_configs() { # dir index flags thr tol qc npcs [chunk] [blocks]
   if [ "$qc" = blocks ]; then skip_qc=false; gmiss=0.1; maf=0.05; imiss=0.1; fi
   if [ "$qc" = counts ]; then skip_qc=false; gmiss=0.1; maf=0.05; precomp=true; fi
   if [ "$qc" = pgen ]; then skip_qc=false; gmiss=0.1; maf=0.05; precomp=true; format=pgen; fi
+  if [ "$qc" = pgen-noqc ]; then precomp=true; format=pgen; fi
   local skip_pca=true
   [ "$npcs" -gt 0 ] && skip_pca=false
   mkdir -p "$dir/config/tractor"
@@ -305,7 +311,7 @@ run_one() { # name index
   rm -rf "$dir"; mkdir -p "$dir"
   # shellcheck disable=SC2086
   (cd "$REPO" && go run ./scripts/gen_tractor_fixture -out "$dir/fixture" $flags) > "$dir/fixture.log" 2>&1 || { echo "$name: fixture generation failed"; return 1; }
-  if [ "$qc" = pgen ]; then
+  if [ "${qc%-noqc}" = pgen ]; then
     local ph=""
     [ "$name" = m ] && ph=placeholders
     prepare_pgen "$dir" $ph > "$dir/prepare.log" 2>&1 || { echo "$name: pgen data preparation FAILED; see $dir/prepare.log"; return 1; }
